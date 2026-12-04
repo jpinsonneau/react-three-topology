@@ -6,6 +6,12 @@
   "version": "0.0.3",
   "description": "A 3D network topology viewer",
   "scripts": {
+    "dev": "npm --prefix prototype run dev",
+    "prototype:dev": "npm --prefix prototype run dev",
+    "prototype:build": "npm --prefix prototype run build",
+    "prototype:test": "npm --prefix prototype run test:ui",
+    "prototype:test:paging": "npm --prefix prototype run test:paging",
+    "prototype:preview": "npm --prefix prototype run preview",
     "clean": "rm -rf dist",
     "rollup": "npm run clean && rollup -c"
   },

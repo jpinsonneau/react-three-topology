@@ -8,8 +8,12 @@ This project is borned on the following observations:
 
 This project is inspired of Building Information Modeling in constructions fields where a single 3D model contains all the items of your project and their related metadas in a single source of truth.
 
+## Kubernetes prototype
+
+The [standalone prototype](prototype/README.md) explores mock Kubernetes network traffic with node and namespace layouts.
+
 # TODOs
-- [X] First implementation with building style view
+- [X] First implementation with a 3D node and namespace layout
 - [ ] Add testing
 - [ ] Allow disposition alternatives
   - [ ] Flat projects rendering (no Node representation)

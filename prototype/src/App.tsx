@@ -1,0 +1,1376 @@
+import {
+  ChevronsUpDown,
+  Activity, ArrowDownUp, ArrowRight, Box, Boxes, CircleHelp, Crosshair, Gauge,
+  ChevronDown, ChevronUp, Eye, EyeOff, Layers3, Network, Pause, Play, RefreshCw, Search, Server, Square, TriangleAlert, X,
+} from 'lucide-react';
+import type { LucideIcon } from 'lucide-react';
+import { createContext, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
+import { Scene } from './Scene';
+import { NodeFloorBrowser } from './NodeFloorBrowser';
+import { NodeChildrenBrowser } from './NodeChildrenBrowser';
+import type { NodeChildMode } from './NodeChildrenBrowser';
+import { GroupBrowser } from './GroupBrowser';
+import { buildMap, compactSiteThreshold, scopedNodeFloors } from './map';
+import { filterKey, filterLabel, filteredInventory, isInventoryFilter, matchesFilters,
+  nodeOption, ownerKindOption, ownerOption, podOption, regionOption, zoneOption } from './filters';
+import type { FilterOption } from './filters';
+import { TopologySearch } from './TopologySearch';
+import type { ChildMode, FloorPage, NamespaceDirection, Route } from './map';
+import type { SiteGroup, SiteGrouping } from './site-groups';
+import { compareFlows, dnsSeverity, formatRate, summarizeDns } from './topology';
+import type { FlowSide, Layout, Metric, Pod, Topology, TrafficFilter, TrafficFlow, TrafficScope } from './topology';
+import { defaultSnapshot, generateMockSnapshot } from './mock-data';
+import { endpointColors } from './pod-layout';
+import { categoricalColor, ownerPalette, podPalette } from './colors';
+import { PagedList, lastPage, pageCount, pageRange } from './paging';
+import { ListControls } from './ListControls';
+import { filterAndSort } from './list-utils';
+import type { ListSort } from './list-utils';
+import { childPageSizes, pageSizeControlWidth, resolveSmartPageSize, smartPageSize } from './page-size';
+
+const metrics = [
+  { id: 'traffic', name: 'Traffic', icon: Activity },
+  { id: 'drops', name: 'Drops', icon: TriangleAlert },
+  { id: 'latency', name: 'Latency', icon: Gauge },
+  { id: 'dns', name: 'DNS', icon: Search },
+] as const;
+
+function defaultTrafficFilter(metric: Metric): TrafficFilter {
+  if (metric === 'drops') return 'top-drops-100';
+  if (metric === 'latency') return 'top-latency-100';
+  if (metric === 'dns') return 'top-dns-100';
+  return 'top-100';
+}
+
+const layouts = [
+  { id: 'nodes', name: 'Nodes', unit: 'node', icon: Server },
+  { id: 'namespaces', name: 'Namespaces', unit: 'namespace', icon: Layers3 },
+  { id: 'owners', name: 'Owners', unit: 'owner', icon: Boxes },
+  { id: 'resources', name: 'Resources', unit: 'pod', icon: Box },
+] as const;
+
+const widthKey: Record<Metric, string> = {
+  traffic: 'Width shows traffic rate',
+  drops: 'Width marks affected flows',
+  latency: 'Width shows TCP RTT',
+  dns: 'Width shows DNS latency',
+};
+
+type Selection = { type: 'flow' | 'owner' | 'namespace' | 'pod' | 'peer'; id: string } | { type: 'route'; route: Route; flow: TrafficFlow } | null;
+type PodDirection = 'both' | 'incoming' | 'outgoing';
+type OwnerPodPage = { ownerId: string; index: number };
+type NamespaceChildPage = { namespace: string; index: number };
+const podDirections = [
+  { id: 'both', name: 'Both directions' },
+  { id: 'incoming', name: 'Incoming' },
+  { id: 'outgoing', name: 'Outgoing' },
+] as const;
+
+const directionLabels = { internal: 'Internal', ingress: 'Ingress', egress: 'Egress' };
+const pageSize = 10;
+const minFlowRowHeight = 50;
+const SnapshotContext = createContext<Topology>(defaultSnapshot);
+
+function peerDetail(peer: ReturnType<Topology['endpoint']>) {
+  return peer.kind === 'workload' ? `${peer.namespace} · ${peer.node.name}` : peer.category;
+}
+
+function dnsResponseSummary({ errors, nxDomain }: ReturnType<typeof summarizeDns>) {
+  return `${errors} ${errors === 1 ? 'error' : 'errors'} · ${nxDomain} NXDOMAIN`;
+}
+
+
+function MetricCard({ icon: Icon, iconClassName, label, value, detail, active, onClick, title }: {
+  icon: LucideIcon; iconClassName: string; label: string; value: ReactNode; detail: ReactNode;
+  active?: boolean; onClick: () => void; title: string;
+}) {
+  return (
+    <button className="stat metric-card" type="button" aria-pressed={active} onClick={onClick} title={title}>
+      <span className={`stat-icon ${iconClassName}`}><Icon size={19} aria-hidden="true" /></span>
+      <span className="stat-content"><span>{label}</span><strong>{value}</strong><small>{detail}</small></span>
+    </button>
+  );
+}
+
+function ChildrenModeControls({ options, value, onChange }: {
+  options: { id: string; name: string }[]; value: string; onChange: (value: string) => void;
+}) {
+  return <div className="metric-controls child-mode-controls" role="radiogroup" aria-label="Contents">
+    {options.map(option => <button key={option.id} type="button" role="radio" aria-checked={value === option.id}
+      aria-pressed={value === option.id} onClick={() => onChange(option.id)}>{option.name}</button>)}
+  </div>;
+}
+
+function FlowField({ option, onFilter, className = '' }: {
+  option: FilterOption; onFilter: (option: FilterOption) => void; className?: string;
+}) {
+  const label = `Filter by ${filterLabel(option)} ${option.name}`;
+  return <button type="button" className={`flow-field ${className}`} title={label} aria-label={label}
+    onClick={() => onFilter(option)}>{option.name}</button>;
+}
+
+function flowMetricValue(flow: TrafficFlow, metric: Metric) {
+  switch (metric) {
+    case 'traffic': return formatRate(flow.mbps);
+    case 'drops': return `${flow.drops}/s`;
+    case 'latency': return flow.rttMs === null ? 'Unavailable' : `${flow.rttMs} ms`;
+    case 'dns': {
+      const latencyMs = flow.dns?.latencyMs;
+      return latencyMs == null ? 'Unavailable' : `${latencyMs} ms`;
+    }
+  }
+}
+
+function FlowRow({ flow, metric, showPods, resources, active, onFilter, onInspect, onHover }: {
+  flow: TrafficFlow; metric: Metric; showPods: boolean; resources: boolean; active: boolean;
+  onFilter: (option: FilterOption) => void; onInspect: (id: string) => void; onHover?: (id: string, hovered: boolean) => void;
+}) {
+  const { endpoint, flowDirection, podById, ownerById } = useContext(SnapshotContext);
+  function fields(side: FlowSide): { resource: FilterOption; node: FilterOption } {
+    const peer = endpoint(flow[side]);
+    const podId = flow[`${side}PodId`];
+    const pod = (resources || showPods) && podId ? podById.get(podId) : undefined;
+    const ip = flow[`${side}Ip`];
+    const resource = pod ? podOption(pod) : resources || peer.kind === 'external'
+      ? { kind: 'ip' as const, id: ip, name: resources ? ip : peer.name, detail: peer.name }
+      : ownerOption(ownerById.get(peer.ownerId)!);
+    const node = peer.kind === 'workload' ? nodeOption(peer.node) : { kind: 'node' as const, id: 'external', name: 'External', detail: '' };
+    return { resource: { ...resource, side }, node: { ...node, side } };
+  }
+  const source = fields('source');
+  const destination = fields('destination');
+  const direction = flowDirection(flow);
+  const dropped = metric !== 'dns' && flow.drops > 0;
+  return (
+    <div className="flow-row" data-selected={active || undefined}
+      onMouseEnter={() => onHover?.(flow.id, true)} onMouseLeave={() => onHover?.(flow.id, false)}>
+      <button className="flow-row-trigger" type="button" title="Inspect flow"
+        aria-label={`Inspect flow from ${source.resource.name} to ${destination.resource.name}`}
+        aria-pressed={active} onClick={() => onInspect(flow.id)} />
+      <div className="flow-row-main">
+        <span className="flow-route">
+          <FlowField option={source.resource} onFilter={onFilter} />
+          <ArrowRight size={13} aria-hidden="true" />
+          <FlowField option={destination.resource} onFilter={onFilter} />
+        </span>
+        <span className="flow-nodes">
+          <FlowField option={{ kind: 'direction', id: direction, name: directionLabels[direction], detail: '' }} onFilter={onFilter}
+            className={direction === 'internal' ? 'direction-tag internal-tag' : 'direction-tag'} />
+          {flow.dns && <FlowField option={{ kind: 'dns-response', id: flow.dns.responseCode, name: flow.dns.responseCode, detail: '' }}
+            onFilter={onFilter} className={`dns-code dns-code-${dnsSeverity(flow.dns)}`} />}
+          <FlowField option={source.node} onFilter={onFilter} /> <span aria-hidden="true">→</span> <FlowField option={destination.node} onFilter={onFilter} />
+        </span>
+      </div>
+      <span className={metric === 'drops' && dropped ? 'flow-value issue-text' : 'flow-value'}>
+        {dropped && <TriangleAlert size={13} className="issue-text" role="img" aria-label="Packet drops observed" />}
+        {flowMetricValue(flow, metric)}
+      </span>
+    </div>
+  );
+}
+
+function FlowEndpoint({ flow, side, resources, onPod }: {
+  flow: TrafficFlow; side: 'source' | 'destination'; resources: boolean; onPod: (id: string) => void;
+}) {
+  const { endpoint, flowResource, podById } = useContext(SnapshotContext);
+  const peer = endpoint(flow[side]);
+  const podId = flow[`${side}PodId`];
+  const pod = podId ? podById.get(podId) : undefined;
+  const detail = peerDetail(peer);
+  const metadata = resources ? [pod?.ip ?? (peer.kind === 'external' ? peer.name : undefined), detail].filter(Boolean).join(' · ') : detail;
+  return (
+    <div>
+      <dt>{side === 'source' ? 'Source' : 'Destination'}{pod ? ' pod' : resources ? ' IP' : ''}</dt>
+      <dd>
+        {pod ? <button className="endpoint-button" type="button" onClick={() => onPod(pod.id)}>{pod.name}</button> :
+          resources ? flowResource(flow, side).name : peer.name}
+        <small>{metadata}</small>
+      </dd>
+    </div>
+  );
+}
+
+function FlowDetails({ flow, close, resources, onPod }: {
+  flow: TrafficFlow; close: () => void; resources: boolean; onPod: (id: string) => void;
+}) {
+  const { flowDirection } = useContext(SnapshotContext);
+  return (
+    <section className="inspector" aria-labelledby="flow-details-title">
+      <div className="section-heading">
+        <h2 id="flow-details-title">Flow details</h2>
+        <button className="icon-button" type="button" title="Close details" aria-label="Close details" onClick={close}><X size={17} /></button>
+      </div>
+      <dl className="details">
+        <div><dt>Direction</dt><dd>{directionLabels[flowDirection(flow)]}</dd></div>
+        <FlowEndpoint flow={flow} side="source" resources={resources} onPod={onPod} />
+        <FlowEndpoint flow={flow} side="destination" resources={resources} onPod={onPod} />
+        <div><dt>Rate</dt><dd>{formatRate(flow.mbps)}</dd></div>
+        <div><dt>Packet drops</dt><dd>{flow.drops}/s{flow.cause && <small className="issue-text">{flow.cause}</small>}</dd></div>
+        {(flow.rttMs !== null || !flow.dns) && <div><dt>TCP RTT p95</dt><dd>{flow.rttMs === null ? 'Unavailable' : `${flow.rttMs} ms`}<small>{flow.rttSamples.toLocaleString()} samples</small></dd></div>}
+        {flow.dns && <>
+          {flow.dns.name && <div><dt>DNS name</dt><dd>{flow.dns.name}</dd></div>}
+          <div><dt>DNS response</dt><dd>{flow.dns.responseCode}</dd></div>
+          <div><dt>DNS latency</dt><dd>{flow.dns.latencyMs === null ? 'Unavailable' : `${flow.dns.latencyMs} ms`}</dd></div>
+        </>}
+      </dl>
+    </section>
+  );
+}
+
+function OwnerDetails({ id, close, onPod, onFilter, filtered, hasFilters, filteredPodIds, podPage, pageSize, onPodPage, onPodHover, query, onQueryChange, sort, onSortChange }: { id: string; close: () => void; onPod: (id: string) => void;
+  onFilter: (option: FilterOption) => void; filtered: boolean; podPage: number; pageSize: number; onPodPage: (page: number) => void;
+  onPodHover: (id: string, over: boolean) => void; hasFilters?: boolean; filteredPodIds?: Set<string>;
+  query: string; onQueryChange: (query: string) => void; sort: ListSort; onSortChange: (sort: ListSort) => void }) {
+  const { ownerById, nodeById, placementsFor, podsForOwner } = useContext(SnapshotContext);
+  const owner = ownerById.get(id)!;
+  const locations = placementsFor(id);
+  const pods = filterAndSort(podsForOwner(id).filter(pod => !filteredPodIds || filteredPodIds.has(pod.id)), query, sort,
+    pod => pod.name, pod => `${pod.name} ${pod.node} ${pod.namespace} ${pod.ip}`, pod => ({ node: pod.node }));
+  const pages = pageCount(pods.length, pageSize);
+  const range = pageRange(pods.length, podPage, pageSize);
+  return (
+    <section className="inspector" aria-labelledby="owner-details-title">
+      <div className="section-heading">
+        <h2 id="owner-details-title">Workload owner details</h2>
+        <button className="icon-button" type="button" title="Close details" aria-label="Close details" onClick={close}><X size={17} /></button>
+      </div>
+      <dl className="details">
+        <div><dt>Name</dt><dd><button className="inspector-title-button" type="button" onClick={() => onFilter(ownerOption(owner))}
+          disabled={filtered} title={filtered ? 'Already filtered to this owner' : 'Filter to this owner'}>{owner.name}</button></dd></div>
+        <div><dt>Namespace</dt><dd><button className="endpoint-button" type="button" onClick={() => onFilter({ kind: 'namespace', id: owner.namespace, name: owner.namespace, detail: '' })}>{owner.namespace}</button></dd></div>
+        <div><dt>Kind</dt><dd><button className="endpoint-button" type="button" onClick={() => onFilter(ownerKindOption(owner.kind))}>{owner.kind}</button></dd></div>
+        <div><dt>Pods</dt><dd>{pods.length}</dd></div>
+      </dl>
+      <ListControls query={query} onQueryChange={onQueryChange} sort={sort} onSortChange={onSortChange}
+        sortOptions={[{ id: 'name', name: 'Name A–Z' }, { id: 'name-desc', name: 'Name Z–A' }, { id: 'node', name: 'Node' }]}
+        placeholder="Search pods" label="Search pods" />
+      <dl className="details">
+        {locations.map(location => (
+          <div key={location.id}><dt><button className="endpoint-button" type="button" onClick={() => onFilter(nodeOption(nodeById.get(location.nodeId)!))}>{nodeById.get(location.nodeId)!.name}</button></dt><dd>{location.pods} {location.pods === 1 ? 'pod' : 'pods'}</dd></div>
+        ))}
+      </dl>
+      <details key={id} className="owner-pod-list" open>
+        <summary>Pods{(hasFilters || query.trim()) && ' (filtered)'} ({pods.length})</summary>
+        <PagedList total={pods.length} page={podPage} pageSize={pageSize} onPage={onPodPage}
+          ariaLabel={`Pods for ${owner.name}`}>
+          <ul className="owner-pod-page">
+              {pods.map(pod => (
+                <li key={pod.id}><button type="button" style={{ borderLeftColor: categoricalColor(pod.id, podPalette) }} onClick={() => onPod(pod.id)}
+                  onPointerEnter={() => onPodHover(pod.id, true)} onPointerLeave={() => onPodHover(pod.id, false)}
+                  onFocus={() => onPodHover(pod.id, true)} onBlur={() => onPodHover(pod.id, false)}>
+                  <span>{pod.name}</span><small>{pod.node}</small>
+                </button></li>
+              ))}
+          </ul>
+        </PagedList>
+        {pages > 1 && <div className="floor-pagination">
+          <button type="button" className="icon-button" title="Previous pod page" aria-label="Previous pod page"
+            disabled={podPage === 0} onClick={() => onPodPage(podPage - 1)}><ChevronUp size={17} /></button>
+          <span aria-live="polite">Pods {range.start}–{range.end} of {pods.length}</span>
+          <button type="button" className="icon-button" title="Next pod page" aria-label="Next pod page"
+            disabled={podPage >= pages - 1} onClick={() => onPodPage(podPage + 1)}><ChevronDown size={17} /></button>
+        </div>}
+      </details>
+    </section>
+  );
+}
+
+function NamespaceDetails({ name, close, onOwnerFilter, onPodFilter, onFilter, filtered, hasFilters, filteredOwnerIds, filteredPodIds, page, pageSize, onPage, onHover, content = 'owners', modeControls, query, onQueryChange, sort, onSortChange }: { name: string; close: () => void; onOwnerFilter: (id: string) => void;
+  onPodFilter: (id: string) => void;
+  onFilter: () => void; filtered: boolean; page: number; pageSize: number; onPage: (page: number) => void; onHover: (id: string, over: boolean) => void;
+  content?: 'all' | 'owners' | 'resources'; modeControls?: ReactNode; hasFilters?: boolean; filteredOwnerIds?: Set<string>; filteredPodIds?: Set<string>;
+  query: string; onQueryChange: (query: string) => void; sort: ListSort; onSortChange: (sort: ListSort) => void }) {
+  const { namespaceByName, ownersFor, podsForOwner, podsForNamespace, directPodsForNamespace } = useContext(SnapshotContext);
+  const namespace = namespaceByName.get(name);
+  const owners = ownersFor(name).filter(owner => !filteredOwnerIds || filteredOwnerIds.has(owner.id));
+  const directPods = directPodsForNamespace(name).filter(pod => !filteredPodIds || filteredPodIds.has(pod.id));
+  const children = content === 'resources' ? podsForNamespace(name).filter(pod => !filteredPodIds || filteredPodIds.has(pod.id)).map(pod => ({ type: 'pod' as const, pod })) :
+    [...owners.map(owner => ({ type: 'owner' as const, owner })), ...directPods.map(pod => ({ type: 'pod' as const, pod }))];
+  const visibleChildren = filterAndSort(children, query, sort,
+    child => child.type === 'pod' ? child.pod.name : child.owner.name,
+    child => child.type === 'pod' ? `${child.pod.name} ${child.pod.namespace} ${child.pod.node} ${child.pod.ip}` : `${child.owner.name} ${child.owner.namespace} ${child.owner.kind}`,
+    child => child.type === 'pod' ? { node: child.pod.node } : { kind: child.owner.kind, count: podsForOwner(child.owner.id).length });
+  const pages = pageCount(visibleChildren.length, pageSize);
+  const range = pageRange(visibleChildren.length, page, pageSize);
+  return (
+    <section className="inspector" aria-labelledby="namespace-details-title">
+      <div className="section-heading">
+        <h2 id="namespace-details-title">Namespace details</h2>
+        <button className="icon-button" type="button" title="Close details" aria-label="Close details" onClick={close}><X size={17} /></button>
+      </div>
+      <dl className="details">
+        <div><dt>Name</dt><dd><button className="inspector-title-button" type="button" onClick={onFilter}
+          disabled={filtered} title={filtered ? 'Already filtered to this namespace' : 'Filter to this namespace'}>{name}</button></dd></div>
+        <div><dt>Pods</dt><dd>{namespace?.pods ?? 0}</dd></div>
+      </dl>
+      {modeControls}
+      <ListControls query={query} onQueryChange={onQueryChange} sort={sort} onSortChange={onSortChange}
+        sortOptions={[{ id: 'name', name: 'Name A–Z' }, { id: 'name-desc', name: 'Name Z–A' }, { id: 'count-desc', name: 'Pods high–low' }, { id: 'count-asc', name: 'Pods low–high' }, { id: 'kind', name: 'Kind' }, { id: 'node', name: 'Node' }]}
+        placeholder="Search contents" label="Search contents" />
+      <details className="owner-pod-list" open>
+        <summary>Contents{(hasFilters || query.trim()) && ' (filtered)'} ({visibleChildren.length})</summary>
+        <PagedList total={visibleChildren.length} page={page} pageSize={pageSize} onPage={onPage}
+          ariaLabel={`${content === 'resources' ? 'Resources' : 'Workload owners'} in ${name}`}>
+          <ul className="owner-pod-page">
+              {visibleChildren.map(child => {
+                if (child.type === 'pod') return <li key={child.pod.id}><button type="button" style={{ borderLeftColor: categoricalColor(child.pod.id, podPalette) }} onClick={() => onPodFilter(child.pod.id)}
+                  onPointerEnter={() => onHover(child.pod.id, true)} onPointerLeave={() => onHover(child.pod.id, false)}
+                  onFocus={() => onHover(child.pod.id, true)} onBlur={() => onHover(child.pod.id, false)}>
+                  <span>{child.pod.name}</span><small>Pod · {child.pod.node}</small>
+                </button></li>;
+                const podsForOwnerCount = podsForOwner(child.owner.id).length;
+                return <li key={child.owner.id}><button type="button" style={{ borderLeftColor: categoricalColor(child.owner.id, ownerPalette) }} onClick={() => onOwnerFilter(child.owner.id)}
+                  onPointerEnter={() => onHover(child.owner.id, true)} onPointerLeave={() => onHover(child.owner.id, false)}
+                  onFocus={() => onHover(child.owner.id, true)} onBlur={() => onHover(child.owner.id, false)}>
+                  <span>{child.owner.name}</span><small>{child.owner.kind} · {podsForOwnerCount} {podsForOwnerCount === 1 ? 'pod' : 'pods'}</small>
+                </button></li>;
+              })}
+          </ul>
+        </PagedList>
+        {pages > 1 && <div className="floor-pagination">
+          <button type="button" className="icon-button" title="Previous owner page" aria-label="Previous owner page"
+            disabled={page === 0} onClick={() => onPage(page - 1)}><ChevronUp size={17} /></button>
+              <span aria-live="polite">Items {range.start}–{range.end} of {visibleChildren.length}</span>
+          <button type="button" className="icon-button" title="Next owner page" aria-label="Next owner page"
+              disabled={page >= pages - 1} onClick={() => onPage(page + 1)}><ChevronDown size={17} /></button>
+        </div>}
+      </details>
+    </section>
+  );
+}
+
+function PodDetails({ pod, close, direction, onDirection, onFilter }: {
+  pod: Pod; close: () => void; direction: PodDirection; onDirection: (direction: PodDirection) => void;
+  onFilter: (option: FilterOption) => void;
+}) {
+  const { ownerById, nodeById } = useContext(SnapshotContext);
+  const owner = pod.ownerId ? ownerById.get(pod.ownerId) : undefined;
+  return (
+    <section className="inspector pod-inspector" aria-labelledby="pod-details-title">
+      <div className="section-heading">
+        <h2 id="pod-details-title">Pod details</h2>
+        <button className="icon-button" type="button" title="Clear pod selection" aria-label="Clear pod selection" onClick={close}><X size={17} /></button>
+      </div>
+      <dl className="details">
+        <div><dt>Name</dt><dd><button className="endpoint-button" type="button" onClick={() => onFilter(podOption(pod))}>{pod.name}</button></dd></div>
+        <div><dt>Namespace</dt><dd><button className="endpoint-button" type="button" onClick={() => onFilter({ kind: 'namespace', id: pod.namespace, name: pod.namespace, detail: '' })}>{pod.namespace}</button></dd></div>
+        <div><dt>Node</dt><dd><button className="endpoint-button" type="button" onClick={() => {
+          const node = [...nodeById.values()].find(item => item.name === pod.node);
+          if (node) onFilter(nodeOption(node));
+        }}>{pod.node}</button></dd></div>
+        <div><dt>IP address</dt><dd><button className="endpoint-button" type="button" onClick={() => onFilter({ kind: 'ip', id: pod.ip, name: pod.ip, detail: pod.name })}>{pod.ip}</button></dd></div>
+        {owner && <div><dt>Owner</dt><dd><button className="endpoint-button" type="button" onClick={() => onFilter(ownerOption(owner))}>{owner.name}</button><small>{owner.kind}</small></dd></div>}
+      </dl>
+      <div className="metric-controls" role="group" aria-label="Pod traffic direction">
+        {podDirections.map(({ id, name }) => (
+          <button key={id} type="button" aria-pressed={direction === id} onClick={() => onDirection(id)}>{name}</button>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function RouteDetails({ route, focusedFlow, metric, close, resources, onFlow, onFilter, onHover }: {
+  route: Route; focusedFlow: TrafficFlow; metric: Metric; close: () => void; resources: boolean; onFlow: (id: string) => void;
+  onFilter: (option: FilterOption) => void; onHover?: (id: string, hovered: boolean) => void;
+}) {
+  const [limit, setLimit] = useState(pageSize);
+  const dnsSummary = metric === 'dns' ? summarizeDns(route.flows) : undefined;
+  const ranked = useMemo(() => [focusedFlow, ...route.flows.filter(flow => flow !== focusedFlow).sort(compareFlows(metric))],
+    [route.flows, metric, focusedFlow]);
+  return (
+    <section className="inspector" aria-labelledby="route-details-title">
+      <div className="section-heading">
+        <h2 id="route-details-title">Aggregated flow</h2>
+        <button className="icon-button" type="button" title="Close details" aria-label="Close details" onClick={close}><X size={17} /></button>
+      </div>
+      <dl className="details">
+        <div><dt>Direction</dt><dd>{directionLabels[route.direction]}</dd></div>
+        <div><dt>Source</dt><dd>{route.source.name}</dd></div>
+        <div><dt>Destination</dt><dd>{route.destination.name}</dd></div>
+        <div><dt>Throughput</dt><dd>{formatRate(route.mbps)} · {route.flows.length} {route.flows.length === 1 ? 'flow' : 'flows'}</dd></div>
+        <div><dt>Packet drops</dt><dd>{route.drops}/s</dd></div>
+        {dnsSummary ? <>
+          <div><dt>DNS p95 latency</dt><dd>{dnsSummary.p95Ms === null ? 'Unavailable' : `${dnsSummary.p95Ms} ms`}</dd></div>
+          <div><dt>DNS responses</dt><dd>{dnsResponseSummary(dnsSummary)}</dd></div>
+        </> : <div><dt>Highest flow p95</dt><dd>{route.rttMs === null ? 'Unavailable' : `${route.rttMs} ms TCP RTT`}</dd></div>}
+      </dl>
+      <div className="route-members">
+        <h4>Flows on this link</h4>
+        {ranked.slice(0, limit).map(flow => (
+          <FlowRow key={flow.id} flow={flow} metric={metric} showPods resources={resources} active={flow === focusedFlow}
+            onInspect={onFlow} onFilter={onFilter} onHover={onHover} />
+        ))}
+        {limit < ranked.length && (
+          <button type="button" onClick={() => setLimit(value => value + pageSize)}>
+            Show more on this link ({limit} of {ranked.length})
+          </button>
+        )}
+      </div>
+    </section>
+  );
+}
+
+export function App() {
+  const [snapshot, setSnapshot] = useState(defaultSnapshot);
+  return (
+    <SnapshotContext.Provider value={snapshot}>
+      <TopologyViewer onRegenerate={() => setSnapshot(generateMockSnapshot())} />
+    </SnapshotContext.Provider>
+  );
+}
+
+function TopologyViewer({ onRegenerate }: { onRegenerate: () => void }) {
+  const snapshot = useContext(SnapshotContext);
+  const { nodeById, flows, endpoint, flowDirection,
+    ownerById, podById, namespaceByName } = snapshot;
+  const [layout, setLayout] = useState<Layout>('nodes');
+  const [resourceGrouping, setResourceGrouping] = useState<SiteGrouping>('none');
+  const [ownerGrouping, setOwnerGrouping] = useState<SiteGrouping>('none');
+  const [nodeGrouping, setNodeGrouping] = useState<SiteGrouping>('none');
+  const [nodeChildrenMode, setNodeChildrenMode] = useState<NodeChildMode>('all');
+  const [nodeBrowserMode, setNodeBrowserMode] = useState<Exclude<NodeChildMode, 'all'>>('namespaces');
+  const [nodeNestedPage, setNodeNestedPage] = useState(0);
+  const [selectedNamespaceNode, setSelectedNamespaceNode] = useState<string>();
+  const [namespaceChildrenMode, setNamespaceChildrenMode] = useState<'all' | 'owners' | 'resources'>('all');
+  const [namespaceChildrenPageSizeSetting, setNamespaceChildrenPageSize] = useState(9);
+  const [namespaceNestedPage, setNamespaceNestedPage] = useState<NamespaceChildPage | null>(null);
+  const [ownerChildrenPageSizeSetting, setOwnerChildrenPageSize] = useState(9);
+  const [nodeNamespacePageSizeSetting, setNodeNamespacePageSize] = useState(9);
+  const [nodeChildrenPageSizeSetting, setNodeChildrenPageSize] = useState(9);
+  const setSharedPageSize = (value: number) => {
+    setNamespaceChildrenPageSize(value);
+    setOwnerChildrenPageSize(value);
+    setNodeNamespacePageSize(value);
+    setNodeChildrenPageSize(value);
+  };
+  const [showChildPreviews, setShowChildPreviews] = useState(true);
+  const [showKeyboardHelp, setShowKeyboardHelp] = useState(false);
+  const [showDebugStats, setShowDebugStats] = useState(false);
+  const [cameraMode, setCameraMode] = useState<'overview' | 'first-person'>('overview');
+  const [metric, setMetric] = useState<Metric>('traffic');
+  const [filters, setFilters] = useState<FilterOption[]>([]);
+  const [searchRevision, setSearchRevision] = useState(0);
+  const [trafficScope, setTrafficScope] = useState<TrafficScope>('all');
+  const [trafficFilter, setTrafficFilter] = useState<TrafficFilter>(() => defaultTrafficFilter('traffic'));
+  const [flowQuery, setFlowQuery] = useState('');
+  const [flowSort, setFlowSort] = useState<ListSort>('count-desc');
+  const [flowLimit, setFlowLimit] = useState(pageSize);
+  const [viewportFlowLimit, setViewportFlowLimit] = useState(pageSize);
+  const [running, setRunning] = useState(() => !window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  const [viewRevision, setViewRevision] = useState(0);
+  const [cameraResetTargetId, setCameraResetTargetId] = useState<string>();
+  const [selection, setSelection] = useState<Selection>(null);
+  const [hoveredFlowId, setHoveredFlowId] = useState<string>();
+  const [podDirection, setPodDirection] = useState<PodDirection>('both');
+  const [floorPage, setFloorPage] = useState<FloorPage | null>(null);
+  const [ownerPodPage, setOwnerPodPage] = useState<OwnerPodPage | null>(null);
+  const [namespaceChildPage, setNamespaceChildPage] = useState<NamespaceChildPage | null>(null);
+  const [browsedGroupId, setBrowsedGroupId] = useState<string>();
+  const [browserFocus, setBrowserFocus] = useState<{ id: string; revision: number }>();
+  const [hoveredBrowserRow, setHoveredBrowserRow] = useState<{ browserId: string; rowId: string }>();
+  const [nodeNamespaceQuery, setNodeNamespaceQuery] = useState('');
+  const [nodeNamespaceSort, setNodeNamespaceSort] = useState<ListSort>('count-desc');
+  const [nodeChildQuery, setNodeChildQuery] = useState('');
+  const [nodeChildSort, setNodeChildSort] = useState<ListSort>('name');
+  const [namespaceContentQuery, setNamespaceContentQuery] = useState('');
+  const [namespaceContentSort, setNamespaceContentSort] = useState<ListSort>('name');
+  const [ownerPodQuery, setOwnerPodQuery] = useState('');
+  const [ownerPodSort, setOwnerPodSort] = useState<ListSort>('name');
+  const [groupMemberQuery, setGroupMemberQuery] = useState('');
+  const [groupMemberSort, setGroupMemberSort] = useState<ListSort>('name');
+  const groupList = useRef<HTMLUListElement>(null);
+  const flowsPanel = useRef<HTMLElement>(null);
+  const flowMetricControls = useRef<HTMLDivElement>(null);
+  const resources = layout === 'resources';
+  const dnsMode = metric === 'dns';
+  const grouping = resources ? resourceGrouping : layout === 'owners' ? ownerGrouping : layout === 'nodes' ? nodeGrouping : 'none';
+  const mapMetric = resources || dnsMode ? metric : 'traffic';
+  const inventoryFilters = filters.filter(isInventoryFilter);
+  const namespace = inventoryFilters.find(filter => filter.kind === 'namespace')?.id ?? 'all';
+  const filteredOwnerId = inventoryFilters.find(filter => filter.kind === 'owner')?.id;
+  const selectedPodId = inventoryFilters.find(filter => filter.kind === 'pod')?.id ??
+    (selection?.type === 'pod' ? selection.id : undefined);
+  const selectedPod = selectedPodId ? podById.get(selectedPodId) : undefined;
+  const mapNamespace = namespace !== 'all' ? namespace : layout === 'nodes' ? 'all' :
+    selectedPod?.namespace ?? (filteredOwnerId ? ownerById.get(filteredOwnerId)?.namespace : undefined) ?? 'all';
+  useLayoutEffect(() => {
+    if (layout === 'nodes' && namespace !== 'all' && nodeChildrenMode === 'namespaces') setNodeChildrenMode('all');
+  }, [layout, namespace, nodeChildrenMode]);
+  const canBrowseFloors = layout === 'nodes' && mapNamespace === 'all';
+  // A selected node always has a details panel, even when an inventory filter
+  // narrows the visible namespaces. The browser list itself remains filtered.
+  const activeFloorPage = layout === 'nodes' ? floorPage : null;
+  const resourceFlows = useMemo(() => flows.filter(flow => {
+    if (filters.length && !matchesFilters(snapshot, filters, flow)) return false;
+    if (!selectedPod) return true;
+    return (podDirection !== 'outgoing' && flow.destinationPodId === selectedPod.id) ||
+      (podDirection !== 'incoming' && flow.sourcePodId === selectedPod.id);
+  }), [snapshot, flows, filters, podDirection, selectedPod]);
+  const directionFlows = useMemo(() => {
+    if (trafficScope === 'all') return resourceFlows;
+    return resourceFlows.filter(flow => {
+      const direction = flowDirection(flow);
+      return trafficScope === 'external' ? direction !== 'internal' : direction === trafficScope;
+    });
+  }, [resourceFlows, trafficScope, flowDirection]);
+  const quickFilterFlows = useMemo(() => {
+    if (trafficFilter === 'top-100') return [...directionFlows].sort((a, b) => b.mbps - a.mbps).slice(0, 100);
+    if (trafficFilter === 'bottom-100') return [...directionFlows].sort((a, b) => a.mbps - b.mbps).slice(0, 100);
+    if (trafficFilter === 'top-drops-100') return [...directionFlows].sort((a, b) => b.drops - a.drops || b.mbps - a.mbps).slice(0, 100);
+    if (trafficFilter === 'bottom-drops-100') return [...directionFlows].sort((a, b) => a.drops - b.drops || a.mbps - b.mbps).slice(0, 100);
+    if (trafficFilter === 'top-latency-100' || trafficFilter === 'bottom-latency-100') {
+      const measured = directionFlows.filter(flow => flow.rttMs !== null);
+      return measured.sort((a, b) => trafficFilter === 'top-latency-100'
+        ? b.rttMs! - a.rttMs! : a.rttMs! - b.rttMs!).slice(0, 100);
+    }
+    if (trafficFilter === 'top-dns-100') {
+      return directionFlows.filter(flow => flow.dns).sort((a, b) =>
+        (b.dns?.latencyMs ?? -1) - (a.dns?.latencyMs ?? -1) || b.mbps - a.mbps).slice(0, 100);
+    }
+    if (trafficFilter === 'dns-without-errors') return directionFlows.filter(flow => flow.dns?.responseCode === 'NOERROR');
+    if (trafficFilter === 'dns-with-errors') return directionFlows.filter(flow => Boolean(flow.dns && flow.dns.responseCode !== 'NOERROR'));
+    return directionFlows;
+  }, [directionFlows, trafficFilter]);
+  const cardFlows = directionFlows;
+  const scopedFlows = useMemo(() => dnsMode ? quickFilterFlows.filter(flow => flow.dns) : quickFilterFlows, [dnsMode, quickFilterFlows]);
+  const visibleFlows = useMemo(() => filterAndSort(scopedFlows, flowQuery, flowSort,
+    flow => `${flow.source} ${flow.destination}`,
+    flow => {
+      const source = endpoint(flow.source);
+      const destination = endpoint(flow.destination);
+      return `${flow.id} ${source.name} ${destination.name} ${flow.sourceIp} ${flow.destinationIp} ${flowDirection(flow)} ${source.kind === 'workload' ? `${source.namespace} ${source.node.name}` : source.category} ${destination.kind === 'workload' ? `${destination.namespace} ${destination.node.name}` : destination.category} ${flow.dns?.responseCode ?? ''} ${flow.dns?.name ?? ''}`;
+    },
+    flow => ({ count: metric === 'traffic' ? flow.mbps : metric === 'drops' ? flow.drops : metric === 'latency' ? (flow.rttMs ?? -1) : (flow.dns?.latencyMs ?? -1) })),
+  [scopedFlows, flowQuery, flowSort, metric, endpoint, flowDirection]);
+  const inventory = useMemo(() => filteredInventory(snapshot, filters, scopedFlows), [snapshot, filters, scopedFlows]);
+  const showResourceEndpoints = resources || Boolean(inventory?.selectedIp);
+  const floorsForNode = useCallback((id: string) => scopedNodeFloors(snapshot, id, inventory), [snapshot, inventory]);
+  const nodeNamespacePageSize = resolveSmartPageSize(nodeNamespacePageSizeSetting,
+    snapshot.nodes.map(node => floorsForNode(node.id).length));
+  const nodeChildrenPageSize = resolveSmartPageSize(nodeChildrenPageSizeSetting,
+    snapshot.nodes.map(node => nodeChildrenMode === 'resources'
+      ? snapshot.podsForNode(node.name).length
+      : new Set(snapshot.podsForNode(node.name).filter(pod => pod.ownerId).map(pod => pod.ownerId)).size));
+  const namespaceChildrenPageSize = resolveSmartPageSize(namespaceChildrenPageSizeSetting,
+    snapshot.namespaces.map(namespace => namespaceChildrenMode === 'resources'
+      ? snapshot.podsForNamespace(namespace.name).length
+      : snapshot.namespaceChildrenCount(namespace.name)));
+  const ownerChildrenPageSize = resolveSmartPageSize(ownerChildrenPageSizeSetting,
+    snapshot.owners.map(owner => snapshot.podsForOwner(owner.id).length));
+  const ranked = visibleFlows;
+  const visibleFlowLimit = Math.max(flowLimit, viewportFlowLimit);
+  const selectedFlow = selection?.type === 'flow' ? scopedFlows.find(flow => flow.id === selection.id) : undefined;
+  const selectedLink = selection?.type === 'route' ? selection : undefined;
+  const focusedFlow = selectedLink?.flow ?? selectedFlow;
+  const inspectedFlow = selectedFlow ?? (selectedLink?.route.flows.length === 1 ? focusedFlow : undefined);
+  const activeOwners = useMemo(() => {
+    const result = new Set<string>();
+    if (selectedPod?.ownerId) result.add(selectedPod.ownerId);
+    if (selection?.type === 'owner') result.add(selection.id);
+    if (focusedFlow) {
+      for (const id of [focusedFlow.source, focusedFlow.destination]) {
+        const peer = endpoint(id);
+        if (peer.kind === 'workload') result.add(peer.ownerId);
+      }
+    }
+    return result;
+  }, [selection, focusedFlow, selectedPod, endpoint]);
+  const map = useMemo(() => buildMap(snapshot, layout, mapNamespace, visibleFlows, activeOwners, {
+    showIdlePeers: !dnsMode && !filters.length && trafficScope === 'all' && trafficFilter === 'all', floorPage: activeFloorPage, selectedPod, focusedFlow, metric: mapMetric,
+    inventory, grouping, namespaceChildPage: namespaceChildPage ?? undefined,
+    childMode: layout === 'nodes' ? nodeChildrenMode : layout === 'namespaces' ? namespaceChildrenMode : undefined,
+    namespacePageSize: layout === 'nodes' ? nodeNamespacePageSize : undefined, childPageSize: layout === 'nodes' ? nodeChildrenPageSize : undefined,
+    namespaceChildPageSize: layout === 'namespaces' ? namespaceChildrenPageSize : undefined, ownerPageSize: layout === 'owners' ? ownerChildrenPageSize : undefined,
+    showPreview: showChildPreviews, namespaceNestedPage: namespaceNestedPage ?? undefined, nodeNestedPage,
+    nodeNamespaceQuery, nodeNamespaceSort, nodeChildQuery, nodeChildSort, namespaceContentQuery, namespaceContentSort, ownerPodQuery, ownerPodSort }),
+  [snapshot, layout, mapNamespace, visibleFlows, activeOwners, dnsMode, filters.length, trafficScope, trafficFilter, activeFloorPage, selectedPod, focusedFlow, mapMetric,
+    inventory, grouping, namespaceChildPage, nodeChildrenMode, namespaceChildrenMode, nodeNamespacePageSize, nodeChildrenPageSize,
+    namespaceChildrenPageSize, ownerChildrenPageSize, namespaceNestedPage, nodeNestedPage, showChildPreviews,
+    nodeNamespaceQuery, nodeNamespaceSort, nodeChildQuery, nodeChildSort, namespaceContentQuery, namespaceContentSort, ownerPodQuery, ownerPodSort]);
+  const browsedGroup = map.siteGroups.find(group => group.id === browsedGroupId);
+  const parentGroup = browsedGroup?.ownerId ?
+    map.siteGroups.find(group => group.containsOwners && group.namespace === browsedGroup.namespace) : undefined;
+  const groupMembers = useMemo(() => {
+    if (!browsedGroup) return [];
+    const memberIds = new Set(browsedGroup.memberIds);
+    const members = browsedGroup.containsOwners ? map.siteGroups.filter(group => memberIds.has(group.id)).map(group => ({
+      id: group.id, name: group.name, color: categoricalColor(group.ownerId ?? group.id, ownerPalette), detail: `${group.kind} · ${group.count} ${group.count === 1 ? 'pod' : 'pods'}`,
+    })) : map.sites.filter(site => memberIds.has(site.id)).map(site => {
+      const pod = site.resource?.kind === 'pod' ? site.resource.pod : undefined;
+      const podCount = site.owner?.pods.length ?? 0;
+      const detail = site.owner ? `${site.owner.kind} · ${podCount} ${podCount === 1 ? 'pod' : 'pods'}` :
+        pod ? `${pod.node} · ${pod.ip}` : site.detail;
+      return { id: site.id, name: site.name,
+        color: pod ? categoricalColor(pod.id, podPalette) : site.owner ? categoricalColor(site.id, ownerPalette) : site.namespace ? snapshot.namespaceByName.get(site.namespace)?.color : site.nodeColor,
+        detail };
+    });
+    return filterAndSort(members, groupMemberQuery, groupMemberSort, member => member.name,
+      member => `${member.name} ${member.detail}`, member => ({
+        count: Number(member.detail.match(/\d+/)?.[0] ?? 0),
+        kind: member.detail.split(' · ')[0],
+      }));
+  }, [browsedGroup, map.siteGroups, map.sites, groupMemberQuery, groupMemberSort]);
+  const compactView = map.sites.length > compactSiteThreshold;
+  const browsingNode = floorPage && layout === 'nodes' ? nodeById.get(floorPage.nodeId) : undefined;
+  const browserFloors = useMemo(() => {
+    if (!browsingNode) return [];
+    const floors = floorsForNode(browsingNode.id).filter(floor => !inventory || inventory.namespaces.has(floor.namespace));
+    return filterAndSort(floors, nodeNamespaceQuery, nodeNamespaceSort, floor => floor.namespace,
+      floor => `${floor.namespace} ${floor.pods}`, floor => ({ count: floor.pods }));
+  }, [browsingNode, floorsForNode, inventory, nodeNamespaceQuery, nodeNamespaceSort]);
+  const selectedPeer = selection?.type === 'peer' ? snapshot.externals.find(peer => peer.id === selection.id) : undefined;
+  const showTrafficTable = !browsingNode && !browsedGroup && (!selection || selection.type === 'flow' || selection.type === 'route');
+  const peerSiteId = selectedPeer && (resources ? `ip:${selectedPeer.ip}` : selectedPeer.id);
+  const peerTraffic = peerSiteId && map.sites.find(site => site.id === peerSiteId)?.detail;
+  const pickedSiteId = peerSiteId ?? (layout === 'resources' && selection?.type === 'pod' ? selection.id :
+    layout === 'owners' && selection?.type === 'owner' ? selection.id :
+    layout === 'namespaces' && selection?.type === 'namespace' ? selection.id :
+    layout === 'namespaces' && selection?.type === 'owner' ? ownerById.get(selection.id)?.namespace :
+    layout === 'nodes' && selection?.type === 'namespace' ? selectedNamespaceNode :
+    compactView ? (layout === 'owners' && selection?.type === 'owner' ? selection.id :
+      layout === 'namespaces' && mapNamespace !== 'all' ? mapNamespace : undefined) : undefined);
+  const browsingId = browsedGroup?.id ?? browsingNode?.id;
+  const focusedBrowser = browserFocus?.id === browsingId ? browserFocus : undefined;
+  const cameraTargetId = focusedBrowser?.id ?? focusedFlow?.id ?? pickedSiteId;
+  const focusId = cameraTargetId === cameraResetTargetId ? undefined : cameraTargetId;
+  const hoveredRow = hoveredBrowserRow?.browserId === browsingId ? hoveredBrowserRow?.rowId : undefined;
+  const hoveredNodeChildId = browsingNode && hoveredBrowserRow?.browserId === browsingNode.id ? hoveredBrowserRow.rowId : undefined;
+  const selectedOwnerId = selection?.type === 'owner' ? selection.id : undefined;
+  const ownerPage = selectedOwnerId && ownerPodPage?.ownerId === selectedOwnerId ? ownerPodPage.index : 0;
+  const hoveredOwnerPodId = selectedOwnerId && hoveredBrowserRow?.browserId === selectedOwnerId ? hoveredBrowserRow.rowId : undefined;
+  const selectedNamespaceName = selection?.type === 'namespace' ? selection.id : undefined;
+  const namespacePage = selectedNamespaceName && (namespaceChildrenMode === 'all' ? namespaceNestedPage : namespaceChildPage)?.namespace === selectedNamespaceName
+    ? (namespaceChildrenMode === 'all' ? namespaceNestedPage!.index : namespaceChildPage!.index) : 0;
+  const hoveredNamespaceOwnerId = selectedNamespaceName && hoveredBrowserRow?.browserId === selectedNamespaceName ? hoveredBrowserRow.rowId : undefined;
+  const nodeChildren = useMemo(() => {
+    if (!browsingNode) return [];
+    const mode = nodeChildrenMode === 'all' ? nodeBrowserMode : nodeChildrenMode;
+    if (mode === 'namespaces') return [];
+    if (mode === 'owners') {
+      const podsByOwner = new Map(snapshot.podsForNode(browsingNode.name).filter(pod => pod.ownerId).map(pod => [pod.ownerId!, 0]));
+      for (const pod of snapshot.podsForNode(browsingNode.name)) if (pod.ownerId) podsByOwner.set(pod.ownerId, (podsByOwner.get(pod.ownerId) ?? 0) + 1);
+      return filterAndSort(snapshot.ownersForNode(browsingNode.name).filter(owner => !inventory || inventory.owners.has(owner.id)), nodeChildQuery, nodeChildSort,
+        owner => owner.name, owner => `${owner.name} ${owner.namespace} ${owner.kind}`, owner => ({ count: podsByOwner.get(owner.id) ?? 0, kind: owner.kind })).map(owner => ({
+        id: owner.id, name: owner.name, detail: `${owner.kind} · ${podsByOwner.get(owner.id) ?? 0} ${(podsByOwner.get(owner.id) ?? 0) === 1 ? 'pod' : 'pods'}`,
+        color: categoricalColor(owner.id, ownerPalette),
+      }));
+    }
+    return filterAndSort(snapshot.podsForNode(browsingNode.name).filter(pod => !inventory || inventory.pods.has(pod.id)), nodeChildQuery, nodeChildSort,
+      pod => pod.name, pod => `${pod.name} ${pod.namespace} ${pod.node} ${pod.ip}`, pod => ({ node: pod.node })).map(pod => ({
+      id: pod.id, name: pod.name, detail: `${pod.namespace} · ${pod.ip}`, color: categoricalColor(pod.id, podPalette),
+    }));
+  }, [browsingNode, nodeChildrenMode, nodeBrowserMode, snapshot, inventory, nodeChildQuery, nodeChildSort]);
+  const activeNodeBrowserMode = nodeChildrenMode === 'all' ? nodeBrowserMode : nodeChildrenMode;
+  const browserPage = Math.min(activeFloorPage?.index ?? 0, lastPage(
+    activeNodeBrowserMode === 'namespaces' ? browserFloors.length : nodeChildren.length,
+    nodeChildrenMode === 'namespaces' || nodeChildrenMode === 'all' ? nodeNamespacePageSize : nodeChildrenPageSize,
+  ));
+  const routes = [...map.routes, ...(map.focusedRoute ? [map.focusedRoute] : [])];
+  const endpointRoles = new Set(map.highlights.values());
+
+  const totalRate = cardFlows.reduce((total, flow) => total + flow.mbps, 0);
+  const totalDrops = cardFlows.reduce((total, flow) => total + flow.drops, 0);
+  const affected = cardFlows.filter(flow => flow.drops > 0).length;
+  let flowRttSum = 0;
+  let measuredFlows = 0;
+  for (const { rttMs } of cardFlows) {
+    if (rttMs === null) continue;
+    flowRttSum += rttMs;
+    measuredFlows++;
+  }
+  const averageFlowRtt = measuredFlows ? flowRttSum / measuredFlows : null;
+  const dnsSummary = useMemo(() => summarizeDns(cardFlows), [cardFlows]);
+  const ingress = cardFlows.reduce((total, flow) => total + (flowDirection(flow) === 'ingress' ? flow.mbps : 0), 0);
+  const egress = cardFlows.reduce((total, flow) => total + (flowDirection(flow) === 'egress' ? flow.mbps : 0), 0);
+  const selectedNamespace = namespaceByName.get(namespace);
+  const ipCount = resources ? map.sites.filter(site => site.resource?.kind === 'ip').length : 0;
+  const inventoryCount = resources ? map.sites.length - ipCount : map.sites.filter(site => !site.external).length;
+  const emptyNamespaces = layout === 'namespaces'
+    ? map.sites.filter(site => site.namespace && namespaceByName.get(site.namespace)?.pods === 0).length : 0;
+  const { unit: inventoryUnit, icon: InventoryIcon } = layouts.find(scope => scope.id === layout)!;
+
+  const groupId = browsedGroup?.id;
+  const nodeId = browsingNode?.id;
+  useLayoutEffect(() => {
+    if (flowsPanel.current) flowsPanel.current.scrollTop = 0;
+  }, [filters, groupId, layout, metric, nodeId, selection, trafficScope, trafficFilter]);
+  useLayoutEffect(() => {
+    const panel = flowsPanel.current;
+    if (!panel) return;
+
+    const fitFlowRows = () => {
+      const rows = getComputedStyle(panel).overflowY === 'auto' ? Math.ceil(panel.clientHeight / minFlowRowHeight) : pageSize;
+      setViewportFlowLimit(Math.max(pageSize, rows));
+    };
+
+    fitFlowRows();
+    const observer = new ResizeObserver(fitFlowRows);
+    observer.observe(panel);
+    return () => observer.disconnect();
+  }, []);
+
+  function applyFilters(next: FilterOption[]) {
+    setFilters(next);
+    setBrowsedGroupId(undefined);
+    setBrowserFocus(undefined);
+    setHoveredBrowserRow(undefined);
+    setCameraResetTargetId(undefined);
+    // Filtering changes the visible inventory, but should not discard the
+    // item the user is inspecting. The selection remains useful as context
+    // while the filtered map and details update around it.
+    setPodDirection('both');
+    setFlowLimit(pageSize);
+    const node = next.find(filter => filter.kind === 'node' && isInventoryFilter(filter));
+    setFloorPage(node ? { nodeId: node.id, index: 0 } : null);
+    // A selected item owns the current camera framing. Updating the inventory
+    // should re-render its contents without remounting the Canvas, otherwise
+    // the selection flight animation runs again for every filter change.
+    if (!selection) setViewRevision(value => value + 1);
+  }
+
+  function selectMetric(next: Metric) {
+    setMetric(next);
+    setTrafficFilter(defaultTrafficFilter(next));
+    setFlowLimit(pageSize);
+    if (dnsMode !== (next === 'dns')) {
+      setSelection(null);
+      setCameraResetTargetId(undefined);
+    }
+  }
+
+  function selectTrafficScope(next: TrafficScope) {
+    if (next === trafficScope) return;
+    setTrafficScope(next);
+    setSelection(null);
+    setFlowLimit(pageSize);
+  }
+
+  function selectMetricFromSummary(next: Metric, scope?: TrafficScope) {
+    if (scope !== undefined) selectTrafficScope(scope);
+    selectMetric(next);
+    const controls = flowMetricControls.current;
+    if (controls && controls.getBoundingClientRect().bottom > window.innerHeight) {
+      controls.scrollIntoView({ block: 'start' });
+    }
+  }
+
+  function addFilter(option: FilterOption) {
+    const key = filterKey(option);
+    const existing = filters.find(filter => filterKey(filter) === key);
+    if (existing?.kind === option.kind && existing.id === option.id) return;
+    applyFilters([...filters.filter(filter => filterKey(filter) !== key), option]);
+  }
+
+  function pickFilter(option: FilterOption) {
+    addFilter(option);
+    if (option.kind === 'owner' && !resources) setSelection({ type: 'owner', id: option.id });
+    if (option.kind === 'ip') {
+      const peer = snapshot.externals.find(peer => peer.ip === option.id);
+      if (peer) setSelection({ type: 'peer', id: peer.id });
+    }
+  }
+
+  function filterNamespace(name: string) {
+    const entry = namespaceByName.get(name);
+    if (!entry) return;
+    const compatible = filters.filter(filter => !isInventoryFilter(filter) || filter.kind === 'node' ||
+      (filter.kind === 'owner' && ownerById.get(filter.id)?.namespace === name));
+    applyFilters([...compatible, { kind: 'namespace', id: name, name, detail: '' }]);
+  }
+
+  function browseNamespace(name: string, sourceId?: string) {
+    if (!namespaceByName.has(name)) return;
+    const sameSelection = selection?.type === 'namespace' && selection.id === name;
+    const sameFocus = !sourceId || browserFocus?.id === sourceId;
+    if (sameSelection && sameFocus) {
+      setSelection(null);
+      setBrowserFocus(undefined);
+      setHoveredBrowserRow(undefined);
+      return;
+    }
+    setBrowsedGroupId(undefined);
+    setNamespaceContentQuery('');
+    setNamespaceContentSort('name');
+    setSelectedNamespaceNode(sourceId);
+    if (layout === 'nodes' && sourceId) setFloorPage(null);
+    setNamespaceChildPage({ namespace: name, index: 0 });
+    setNamespaceNestedPage({ namespace: name, index: 0 });
+    if (layout === 'nodes' && sourceId) focusBrowser(sourceId);
+    else setBrowserFocus(undefined);
+    setHoveredBrowserRow(undefined);
+    setSelection({ type: 'namespace', id: name });
+  }
+
+  function filterToGroup(group: SiteGroup) {
+    if (group.ownerId) {
+      const owner = ownerById.get(group.ownerId);
+      if (!owner) return;
+      const compatible = filters.filter(filter => !isInventoryFilter(filter) || filter.kind === 'node' ||
+        (filter.kind === 'namespace' && filter.id === group.namespace));
+      applyFilters([...compatible, ownerOption(owner)]);
+    } else {
+      const options: FilterOption[] = [];
+      if (group.scope === 'node' || group.scope === 'node-namespace') {
+        const node = group.nodeId ? nodeById.get(group.nodeId) : undefined;
+        if (node) options.push(nodeOption(node));
+      }
+      if (group.scope === 'namespace' || group.scope === 'node-namespace') {
+        options.push({ kind: 'namespace', id: group.namespace, name: group.namespace, detail: '' });
+      }
+      if (options.length) applyFilters([...filters.filter(filter => !isInventoryFilter(filter)), ...options]);
+    }
+    browseGroup(group.id);
+  }
+
+  function regenerate() {
+    onRegenerate();
+    applyFilters([]);
+    resetLocalListState();
+    // A new mock snapshot is a new cluster view. Clear transient selection and
+    // paging state so stale item ids cannot suppress the overview previews.
+    setSelection(null);
+    setFloorPage(null);
+    setNodeNestedPage(0);
+    setNamespaceNestedPage(null);
+    setNamespaceChildPage(null);
+    setViewRevision(value => value + 1);
+    setTrafficScope('all');
+    setTrafficFilter(defaultTrafficFilter('traffic'));
+    setSearchRevision(value => value + 1);
+  }
+
+  function resetInventoryView() {
+    applyFilters([]);
+    resetLocalListState();
+    setMetric('traffic');
+    setTrafficScope('all');
+    setTrafficFilter(defaultTrafficFilter('traffic'));
+    setSelection(null);
+    setBrowsedGroupId(undefined);
+    setBrowserFocus(undefined);
+    setHoveredBrowserRow(undefined);
+    setFloorPage(null);
+    setCameraResetTargetId(undefined);
+    setSearchRevision(value => value + 1);
+    setViewRevision(value => value + 1);
+  }
+
+  function resetLocalListState() {
+    setFlowQuery('');
+    setFlowSort('count-desc');
+    setNodeNamespaceQuery('');
+    setNodeNamespaceSort('count-desc');
+    setNodeChildQuery('');
+    setNodeChildSort('name');
+    setNamespaceContentQuery('');
+    setNamespaceContentSort('name');
+    setOwnerPodQuery('');
+    setOwnerPodSort('name');
+    setGroupMemberQuery('');
+    setGroupMemberSort('name');
+  }
+
+  function selectLayout(next: Layout) {
+    if (next === layout) return;
+    setLayout(next);
+    setBrowsedGroupId(undefined);
+    setBrowserFocus(undefined);
+    setHoveredBrowserRow(undefined);
+    if (next === 'resources' || resources) {
+      setSelection(current => current?.type === 'route' ? { type: 'flow', id: current.flow.id } :
+        current?.type === 'owner' || current?.type === 'peer' ? null : current);
+    }
+  }
+
+  function selectFlow(id: string) {
+    setBrowserFocus(undefined);
+    setCameraResetTargetId(undefined);
+    if (id === cameraResetTargetId && id === focusedFlow?.id) return;
+    setSelection(current => current?.type === 'flow' && current.id === id ? null : { type: 'flow', id });
+  }
+
+  function selectOwner(id: string, parentId?: string) {
+    const sameSelection = selection?.type === 'owner' && selection.id === id;
+    const sameFocus = layout === 'owners' && browserFocus?.id === id;
+    setCameraResetTargetId(undefined);
+    setOwnerPodQuery('');
+    setOwnerPodSort('name');
+    if (sameSelection && sameFocus) {
+      setSelection(null);
+      setBrowserFocus(undefined);
+      setHoveredBrowserRow(undefined);
+      return;
+    }
+    if (layout === 'owners') focusBrowser(id);
+    else if (layout === 'nodes') {
+      const parentNode = parentId ? snapshot.nodeById.get(parentId) : undefined;
+      const placement = parentNode ? snapshot.placementsFor(id).find(item => item.nodeId === parentNode.id) : snapshot.placementsFor(id)[0];
+      if (placement) {
+        setFloorPage({ nodeId: placement.nodeId, index: 0 });
+        focusBrowser(placement.nodeId);
+      }
+    } else if (layout === 'namespaces' && parentId) focusBrowser(parentId);
+    else setBrowserFocus(undefined);
+    setOwnerPodPage(current => current?.ownerId === id ? current : { ownerId: id, index: 0 });
+    setSelection({ type: 'owner', id });
+  }
+
+  const stepOwnerPods = useCallback((ownerId: string, direction: NamespaceDirection) => {
+    const count = snapshot.podsForOwner(ownerId).length;
+    const last = lastPage(count, ownerChildrenPageSize);
+    setOwnerPodPage(current => {
+      const index = Math.max(0, Math.min(last, (current?.ownerId === ownerId ? current.index : 0) + direction));
+      return current?.ownerId === ownerId && current.index === index ? current : { ownerId, index };
+    });
+  }, [snapshot, ownerChildrenPageSize]);
+
+  const stepNamespaceChildren = useCallback((namespaceName: string, direction: NamespaceDirection) => {
+    const count = namespaceChildrenMode === 'resources'
+      ? snapshot.podsForNamespace(namespaceName).length
+      : snapshot.namespaceChildrenCount(namespaceName);
+    const last = lastPage(count, namespaceChildrenPageSize);
+    const updatePage = namespaceChildrenMode === 'all' ? setNamespaceNestedPage : setNamespaceChildPage;
+    updatePage(current => {
+      const index = Math.max(0, Math.min(last, (current?.namespace === namespaceName ? current.index : 0) + direction));
+      return current?.namespace === namespaceName && current.index === index ? current : { namespace: namespaceName, index };
+    });
+  }, [snapshot, namespaceChildrenMode, namespaceChildrenPageSize]);
+
+  function selectPeer(id: string) {
+    setBrowserFocus(undefined);
+    setCameraResetTargetId(undefined);
+    if (layout === 'nodes') setFloorPage(null);
+    setSelection(current => current?.type === 'peer' && current.id === id ? null : { type: 'peer', id });
+  }
+
+  function selectPod(id: string, parentId?: string) {
+    const pod = podById.get(id);
+    if (!pod) return;
+    if (layout === 'nodes') {
+      const node = parentId ? nodeById.get(parentId) : nodeById.get(pod.node);
+      if (node) {
+        setFloorPage({ nodeId: node.id, index: 0 });
+        focusBrowser(node.id);
+      }
+    } else if (layout === 'namespaces' && parentId) focusBrowser(parentId);
+    else setBrowserFocus(undefined);
+    setCameraResetTargetId(undefined);
+    setSelection(current => current?.type === 'pod' && current.id === id ? null : { type: 'pod', id });
+  }
+
+  function filterPod(id: string) {
+    const pod = podById.get(id);
+    if (pod) addFilter(podOption(pod));
+  }
+
+  function clearPod() {
+    if (selection?.type === 'pod') setSelection(null);
+    else applyFilters(filters.filter(filter => filter.kind !== 'pod' || filter.side));
+  }
+
+  function selectRoute(id: string) {
+    setBrowserFocus(undefined);
+    setCameraResetTargetId(undefined);
+    if (id === map.focusedRoute?.id || id === selectedLink?.route.id) {
+      if (cameraResetTargetId !== focusedFlow?.id) setSelection(null);
+      return;
+    }
+    const route = map.routes.find(candidate => candidate.id === id);
+    if (route) setSelection({ type: 'route', route, flow: [...route.flows].sort(compareFlows(metric))[0] });
+  }
+
+  function focusBrowser(id: string) {
+    setCameraResetTargetId(undefined);
+    setBrowserFocus(current => ({ id, revision: (current?.revision ?? 0) + 1 }));
+    setHoveredBrowserRow(undefined);
+  }
+
+  function browseGroup(id: string) {
+    setGroupMemberQuery('');
+    setGroupMemberSort('name');
+    setBrowsedGroupId(id);
+    focusBrowser(id);
+  }
+
+  function browseNode(nodeId: string) {
+    setNodeNamespaceQuery('');
+    setNodeNamespaceSort('count-desc');
+    setNodeChildQuery('');
+    setNodeChildSort('name');
+    setBrowsedGroupId(undefined);
+    focusBrowser(nodeId);
+    setSelection(null);
+    setFloorPage(current => current?.nodeId === nodeId ? current : { nodeId, index: 0 });
+    setNodeNestedPage(0);
+  }
+
+  function nodeChildrenPageCount(nodeId: string) {
+    const node = nodeById.get(nodeId);
+    if (!node || nodeChildrenMode === 'namespaces' || nodeChildrenMode === 'all') return Math.ceil(floorsForNode(nodeId).length / nodeNamespacePageSize);
+    if (nodeChildrenMode === 'resources') return Math.ceil(snapshot.podsForNode(node.name).length / nodeChildrenPageSize);
+    const owners = new Set(snapshot.podsForNode(node.name).filter(pod => pod.ownerId).map(pod => pod.ownerId));
+    return Math.ceil(owners.size / nodeChildrenPageSize);
+  }
+
+  function hoverBrowserRow(browserId: string, rowId: string, over: boolean) {
+    setHoveredBrowserRow(current => over ? { browserId, rowId } :
+      current?.browserId === browserId && current.rowId === rowId ? undefined : current);
+  }
+
+  const scrollGroup = useCallback((delta: number) => {
+    const list = groupList.current;
+    if (!list || list.scrollHeight <= list.clientHeight) return false;
+    list.scrollTop += delta;
+    return true;
+  }, []);
+
+  const stepFloor = useCallback((nodeId: string, direction: NamespaceDirection) => {
+    const last = nodeChildrenPageCount(nodeId) - 1;
+    setFloorPage(current => {
+      const index = Math.max(0, Math.min(last, (current?.nodeId === nodeId ? current.index : 0) + direction));
+      return current?.nodeId === nodeId && current.index === index ? current : { nodeId, index };
+    });
+  }, [floorsForNode, nodeChildrenMode, snapshot, nodeById, nodeNamespacePageSize, nodeChildrenPageSize]);
+
+  return (
+    <>
+      <header className="topbar">
+        <div className="topbar-content">
+          <div className="brand"><span className="brand-icon"><Network size={20} /></span> Cluster Topology</div>
+          <button className="dataset" type="button" onClick={regenerate} title="Generate a new mock snapshot">
+            <RefreshCw size={13} aria-hidden="true" /> Mock data
+          </button>
+        </div>
+      </header>
+
+      <main>
+        <div className="workspace">
+          <div className="summary" aria-label="Cluster and traffic summary">
+            <button className="stat inventory-reset" type="button" onClick={resetInventoryView}
+              title="Reset filters and return to the full cluster view">
+              <span className="stat-icon"><InventoryIcon size={19} /></span><span className="stat-content">
+              <span>{inventory ? 'Visible inventory' : 'Cluster inventory'}</span>
+              <strong>{`${inventoryCount} ${inventoryUnit}${inventoryCount === 1 ? '' : 's'}`}</strong>
+              {resources && <small>{`${ipCount} ${ipCount === 1 ? 'IP address' : 'IP addresses'}`}</small>}
+              {layout === 'namespaces' && emptyNamespaces > 0 && <small>{emptyNamespaces} empty</small>}
+              </span>
+            </button>
+            <MetricCard icon={ArrowDownUp} iconClassName="traffic-icon" label="Observed traffic" value={formatRate(totalRate)}
+              detail={`${cardFlows.length} directed flows`} active={metric === 'traffic'} title="Show all traffic"
+              onClick={() => selectMetricFromSummary('traffic', 'all')} />
+            <MetricCard icon={Network} iconClassName="boundary-icon" label="External traffic" value={formatRate(ingress + egress)}
+              detail={<><span>In {formatRate(ingress)}</span> · <span>Out {formatRate(egress)}</span></>} title="Show ingress and egress flows"
+              onClick={() => selectMetricFromSummary('traffic', 'external')} />
+            <MetricCard icon={TriangleAlert} iconClassName="drop-icon" label="Packet drops" value={<>{totalDrops} <span className="stat-unit">packets/s</span></>}
+              detail={`${affected} affected ${affected === 1 ? 'flow' : 'flows'}`} active={metric === 'drops'} title="Show packet drops"
+              onClick={() => selectMetricFromSummary('drops')} />
+            <MetricCard icon={Gauge} iconClassName="latency-icon" label="TCP latency"
+              value={averageFlowRtt === null ? 'Unavailable' : `${averageFlowRtt.toLocaleString(undefined, { maximumFractionDigits: 1 })} ms`}
+              detail={measuredFlows ? `Avg. flow p95 · ${measuredFlows} ${measuredFlows === 1 ? 'flow' : 'flows'}` : 'No RTT measurements'}
+              active={metric === 'latency'} title="Show TCP latency. Average of measured per-flow p95 RTT values."
+              onClick={() => selectMetricFromSummary('latency')} />
+            <MetricCard icon={Search} iconClassName="dns-icon" label="DNS p95 latency"
+              value={dnsSummary.p95Ms === null ? 'Unavailable' : `${dnsSummary.p95Ms} ms`}
+              detail={dnsSummary.count ? dnsResponseSummary(dnsSummary) : 'No DNS flows'} active={dnsMode}
+              title="Show DNS flows" onClick={() => selectMetricFromSummary('dns')} />
+          </div>
+          <TopologySearch key={searchRevision} snapshot={snapshot} filters={filters} onPick={pickFilter}
+            onRemove={option => applyFilters(filters.filter(filter => filter !== option))} onClear={() => applyFilters([])}
+            trafficScope={trafficScope} onTrafficScope={selectTrafficScope} />
+
+          <section className="topology-panel" aria-label="Network topology">
+            <div className="topology-toolbar">
+              <span className="site-grouping toolbar-scope-label">Scope</span>
+              <div className="layout-controls" role="group" aria-label="Topology scope">
+                {layouts.map(({ id, name, icon: Icon }) => (
+                  <button key={id} type="button" aria-pressed={layout === id} onClick={() => selectLayout(id)}>
+                    <Icon size={15} /> {name}
+                  </button>
+                ))}
+              </div>
+              <div className="topology-toolbar-options">
+              {(resources || layout === 'owners' || layout === 'nodes') && (
+                <label className="site-grouping">Group by
+                  <select value={grouping} onChange={event => {
+                    const next = event.target.value as SiteGrouping;
+                    if (resources) setResourceGrouping(next);
+                    else if (layout === 'owners') setOwnerGrouping(next === 'namespace' || next === 'node' || next === 'node-namespace' ? next : 'none');
+                    else setNodeGrouping(next === 'region' || next === 'zone' || next === 'region-zone' ? next : 'none');
+                    setBrowsedGroupId(undefined);
+                    setBrowserFocus(undefined);
+                    setHoveredBrowserRow(undefined);
+                  }}>
+                    <option value="none">None</option>
+                    {layout === 'nodes' && <><option value="region">Region</option><option value="zone">Zone</option><option value="region-zone">Region and zone</option></>}
+                    {layout !== 'nodes' && <><option value="node">Node</option>
+                    <option value="namespace">Namespace</option>
+                    {layout === 'owners' && <option value="node-namespace">Node and namespace</option>}</>}
+                    {resources && <><option value="owner">Owner</option><option value="node-namespace">Node and namespace</option><option value="namespace-owner">Namespace and owner</option><option value="node-namespace-owner">Node, namespace and owner</option></>}
+                  </select>
+                </label>
+              )}
+              {layout === 'nodes' && <label className="site-grouping">Children:
+                <select value={nodeChildrenMode} onChange={event => setNodeChildrenMode(event.target.value as NodeChildMode)}>
+                  <option value="all">All</option>{namespace === 'all' && <option value="namespaces">Namespaces</option>}<option value="owners">Owners</option><option value="resources">Resources</option>
+                </select>
+                <select aria-label="Children page size" style={{ width: pageSizeControlWidth(nodeChildrenMode === 'namespaces' || nodeChildrenMode === 'all' ? nodeNamespacePageSizeSetting : nodeChildrenPageSizeSetting) }} value={nodeChildrenMode === 'namespaces' || nodeChildrenMode === 'all' ? nodeNamespacePageSizeSetting : nodeChildrenPageSizeSetting} onChange={event => {
+                  const value = Number(event.target.value);
+                  setSharedPageSize(value);
+                  setFloorPage(current => current ? { ...current, index: 0 } : current);
+                }}>
+                  <option value={smartPageSize}>Smart</option>
+                  {childPageSizes.map(size => <option key={size} value={size}>{size}</option>)}
+                </select>
+              </label>}
+              {layout === 'namespaces' && <label className="site-grouping">Children:
+                <select value={namespaceChildrenMode} onChange={event => setNamespaceChildrenMode(event.target.value as 'all' | 'owners' | 'resources')}>
+                  <option value="all">All</option><option value="owners">Owners</option><option value="resources">Resources</option>
+                </select>
+                <select aria-label="Namespace children page size" style={{ width: pageSizeControlWidth(namespaceChildrenPageSizeSetting) }} value={namespaceChildrenPageSizeSetting} onChange={event => {
+                  setSharedPageSize(Number(event.target.value));
+                  setNamespaceChildPage(current => current ? { ...current, index: 0 } : current);
+                }}>
+                  <option value={smartPageSize}>Smart</option>
+                  {childPageSizes.map(size => <option key={size} value={size}>{size}</option>)}
+                </select>
+              </label>}
+              {layout === 'owners' && <label className="site-grouping">Pods per owner:
+                <select aria-label="Owner children page size" style={{ width: pageSizeControlWidth(ownerChildrenPageSizeSetting) }} value={ownerChildrenPageSizeSetting} onChange={event => {
+                  setSharedPageSize(Number(event.target.value));
+                }}>
+                  <option value={smartPageSize}>Smart</option>
+                  {childPageSizes.map(size => <option key={size} value={size}>{size}</option>)}
+                </select>
+              </label>}
+              <button className="icon-button preview-toggle" type="button" aria-label={showChildPreviews ? 'Hide child previews' : 'Show child previews'}
+                aria-pressed={showChildPreviews} title={showChildPreviews ? 'Hide child previews' : 'Show child previews'}
+                onClick={() => setShowChildPreviews(value => !value)}>
+                {showChildPreviews ? <Eye size={17} /> : <EyeOff size={17} />}
+              </button>
+              </div>
+            </div>
+            <div className="scene">
+              <Scene snapshot={snapshot} inventory={inventory} layout={layout} metric={metric} sites={map.sites} siteGroups={map.siteGroups} routes={routes}
+                width={map.width} depth={map.depth} centerZ={map.centerZ} boundaryZ={map.boundaryZ} running={running}
+                namespace={mapNamespace} activeOwners={activeOwners} selectedRoute={map.focusedRoute?.id ?? null}
+                focusRoute={focusId === focusedFlow?.id ? map.focusedRoute : undefined}
+                focusSiteId={focusId !== focusedFlow?.id && focusId !== browsedGroup?.id ? focusId : undefined}
+                focusNestedId={selection?.type === 'namespace' || selection?.type === 'owner' || selection?.type === 'pod' ? selection.id : undefined}
+                focusGroupId={focusId === browsedGroup?.id ? focusId : undefined} focusRevision={focusedBrowser?.revision}
+                viewRevision={viewRevision} onOwner={selectOwner} onRoute={selectRoute} onNamespace={browseNamespace} onPeer={selectPeer} hoveredFlowId={hoveredFlowId}
+                selectedGroupId={browsedGroup?.id} onGroup={browseGroup} onGroupScroll={scrollGroup}
+                visibleGroupMemberIds={browsedGroup ? new Set(groupMembers.map(member => member.id)) : undefined}
+                hoveredGroupMemberId={browsedGroup ? hoveredRow : undefined} hoveredNodeNamespace={canBrowseFloors ? hoveredRow : undefined}
+                showChildPreviews={showChildPreviews}
+                highlights={map.highlights} onPod={selectPod}
+                browsingNode={browsingNode?.id} onBrowseNode={layout === 'nodes' ? browseNode : undefined}
+                onStepFloor={canBrowseFloors ? stepFloor : undefined} ownerPodPage={ownerPodPage ?? undefined}
+                onStepOwnerPods={layout === 'owners' ? stepOwnerPods : undefined}
+                onStepNamespaceChildren={layout === 'namespaces' ? stepNamespaceChildren : undefined} hoveredPodId={hoveredOwnerPodId}
+                hoveredOwnerId={hoveredNamespaceOwnerId} selectedNamespaceId={selectedNamespaceName}
+                childrenMode={layout === 'nodes' ? nodeChildrenMode : layout === 'namespaces' ? namespaceChildrenMode : undefined}
+                namespacePageSize={layout === 'nodes' ? nodeNamespacePageSize : undefined} childPageSize={layout === 'nodes' ? nodeChildrenPageSize : undefined}
+                hoveredNodeChildId={layout === 'nodes' && nodeChildrenMode !== 'namespaces' ? hoveredNodeChildId : undefined}
+                onKeyboardHome={() => { setCameraResetTargetId(cameraTargetId); setViewRevision(value => value + 1); }}
+                onKeyboardEscape={() => { setSelection(null); setBrowsedGroupId(undefined); setBrowserFocus(undefined); setHoveredBrowserRow(undefined); }}
+                onKeyboardHelp={() => setShowKeyboardHelp(value => !value)}
+                onKeyboardDebug={() => setShowDebugStats(value => !value)} showDebugStats={showDebugStats}
+                cameraMode={cameraMode} onCameraMode={() => setCameraMode(value => value === 'overview' ? 'first-person' : 'overview')} />
+              {showKeyboardHelp && <div className="keyboard-help" role="dialog" aria-label="Keyboard shortcuts">
+                <strong>Keyboard shortcuts</strong>
+                <span>Arrow keys / ZQSD · Pan or walk</span><span>Ctrl + Arrow keys / ZQSD · Rotate / look</span>
+                <span>+ / − · Zoom</span><span>Page Up / Down · Browse pages</span>
+                <span>Home · Reset view</span><span>Escape · Clear selection</span>
+                <span>V · Toggle first-person / overview</span>
+                <button type="button" onClick={() => setShowKeyboardHelp(false)}>Close</button>
+              </div>}
+              {(layout === 'owners' ? selectedNamespace?.owners : selectedNamespace?.pods) === 0 ?
+                <p className="scene-message">{namespace} is empty</p> :
+                inventory && !map.sites.length && <p className="scene-message">No matching resources in this view.</p>}
+              <div className="scene-tools">
+                <button type="button" title={running ? 'Pause animation' : 'Play animation'} aria-label={running ? 'Pause animation' : 'Play animation'} onClick={() => setRunning(value => !value)}>
+                  {running ? <Pause size={17} /> : <Play size={17} />}
+                </button>
+                <button type="button" title="Reset camera" aria-label="Reset camera" onClick={() => {
+                  setCameraResetTargetId(cameraTargetId);
+                  setViewRevision(value => value + 1);
+                }}><Crosshair size={18} /></button>
+              </div>
+              <div className="scene-hint"><CircleHelp size={14} />
+                {cameraMode === 'first-person' ? 'Click to capture mouse · Arrow keys / ZQSD to walk · Ctrl + Arrow keys / ZQSD to look · V to exit'
+                : browsedGroup ? 'Scroll over the group to browse its list'
+                  : map.siteGroups.length ? 'Click a group to browse · Hover for names'
+                  : compactView ? 'Hover for names · Zoom in to see labels'
+                  : canBrowseFloors ? 'Scroll over a node to browse namespaces · Scroll elsewhere to zoom'
+                  : 'Drag to orbit · Scroll to zoom · Hover for details'}
+              </div>
+            </div>
+            <div className="scene-footer">
+              <div className="scene-footer-options">
+                <span>{routes.length}{!focusedFlow && ` of ${map.totalRoutes}`} traffic links shown</span>
+              </div>
+              <div className="encoding-key">
+                {!resources && <span><Box size={14} /> {layout !== 'owners' && mapNamespace === 'all' && !focusedFlow ? 'Select a namespace to see workload owners' : 'Workload owner'}</span>}
+                {(resources || layout === 'owners' || mapNamespace !== 'all') && <span><Square size={12} /> Select a pod for traffic</span>}
+                {endpointRoles.has('source') && <span><Square size={12} fill={endpointColors.source} /> Source</span>}
+                {endpointRoles.has('destination') && <span><Square size={12} fill={endpointColors.destination} /> Destination</span>}
+                {endpointRoles.has('both') && <span><Square size={12} fill={endpointColors.both} /> Source and destination</span>}
+                {canBrowseFloors && <span className="boundary-key"><ChevronsUpDown size={14} /> Browse namespaces</span>}
+                <span className="boundary-key"><Network size={14} /> {resources ? 'IP marker size shows traffic' : 'External peer size shows traffic'}</span>
+                <span><Activity size={14} /> {widthKey[metric]} · Select a link to inspect it</span>
+                {dnsMode ? <>
+                  <span className="drop-key"><TriangleAlert size={14} /> DNS error</span>
+                  <span className="boundary-key"><CircleHelp size={14} /> NXDOMAIN</span>
+                </> : <span className="drop-key"><TriangleAlert size={14} /> Drops observed</span>}
+              </div>
+            </div>
+          </section>
+
+          <aside className="flows-panel" ref={flowsPanel} aria-labelledby="traffic-title">
+            {activeFloorPage && browsingNode && selection?.type !== 'owner' && selection?.type !== 'pod' && selection?.type !== 'namespace' && (
+              <>
+                {activeNodeBrowserMode === 'namespaces' ? <NodeFloorBrowser key={browsingNode.id} node={browsingNode} page={browserPage} pageSize={nodeNamespacePageSize}
+                  query={nodeNamespaceQuery} onQueryChange={query => { setNodeNamespaceQuery(query); setFloorPage(current => current ? { ...current, index: 0 } : current); }}
+                  sort={nodeNamespaceSort} onSortChange={sort => { setNodeNamespaceSort(sort); setFloorPage(current => current ? { ...current, index: 0 } : current); }}
+                  modeControls={<ChildrenModeControls options={[{ id: 'namespaces', name: 'Namespaces' }, { id: 'owners', name: 'Owners' }, { id: 'resources', name: 'Resources' }]}
+                    value={activeNodeBrowserMode} onChange={value => nodeChildrenMode === 'all' ? setNodeBrowserMode(value as Exclude<NodeChildMode, 'all'>) : setNodeChildrenMode(value as NodeChildMode)} />}
+                  floors={browserFloors}
+                  onPage={index => setFloorPage(current => current?.nodeId === browsingNode.id && current.index !== index
+                    ? { ...current, index } : current)}
+                  onNamespace={browseNamespace}
+                  colorForNamespace={name => snapshot.namespaceByName.get(name)?.color ?? '#8293aa'}
+                  onFilterNode={() => addFilter(nodeOption(browsingNode))}
+                  onFilterRegion={() => browsingNode.region && addFilter(regionOption(browsingNode.region))}
+                  onFilterZone={() => addFilter(zoneOption(browsingNode.zone))}
+                  filtered={inventoryFilters.some(filter => filter.kind === 'node' && filter.id === browsingNode.id)} hasFilters={filters.length > 0}
+                  onHover={(id, over) => hoverBrowserRow(browsingNode.id, id, over)}
+                  onClose={() => setFloorPage(null)} /> : <NodeChildrenBrowser node={browsingNode} mode={nodeChildrenMode} children={nodeChildren}
+                    query={nodeChildQuery} onQueryChange={query => { setNodeChildQuery(query); setFloorPage(current => current ? { ...current, index: 0 } : current); }}
+                    sort={nodeChildSort} onSortChange={sort => { setNodeChildSort(sort); setFloorPage(current => current ? { ...current, index: 0 } : current); }}
+                    modeControls={<ChildrenModeControls options={[{ id: 'namespaces', name: 'Namespaces' }, { id: 'owners', name: 'Owners' }, { id: 'resources', name: 'Resources' }]}
+                      value={activeNodeBrowserMode} onChange={value => nodeChildrenMode === 'all' ? setNodeBrowserMode(value as Exclude<NodeChildMode, 'all'>) : setNodeChildrenMode(value as NodeChildMode)} />}
+                    page={nodeChildrenMode === 'all' ? nodeNestedPage : browserPage} pageSize={nodeChildrenPageSize} onPage={index => nodeChildrenMode === 'all'
+                      ? setNodeNestedPage(index)
+                      : setFloorPage(current => current?.nodeId === browsingNode.id && current.index !== index ? { ...current, index } : current)}
+                    onSelect={id => activeNodeBrowserMode === 'owners'
+                      ? (ownerById.has(id) && addFilter(ownerOption(ownerById.get(id)!)))
+                      : filterPod(id)}
+                    onHover={(id, over) => hoverBrowserRow(browsingNode.id, id, over)} onClose={() => setFloorPage(null)} hasFilters={filters.length > 0}
+                    onFilterNode={() => addFilter(nodeOption(browsingNode))}
+                    onFilterRegion={() => browsingNode.region && addFilter(regionOption(browsingNode.region))}
+                    onFilterZone={() => addFilter(zoneOption(browsingNode.zone))}
+                    filtered={inventoryFilters.some(filter => filter.kind === 'node' && filter.id === browsingNode.id)} />}
+              </>
+            )}
+            {browsedGroup && (
+              <GroupBrowser key={browsedGroup.id} group={browsedGroup} parent={parentGroup} members={groupMembers} listRef={groupList}
+                query={groupMemberQuery} onQueryChange={setGroupMemberQuery} sort={groupMemberSort} onSortChange={setGroupMemberSort}
+                selectedMemberId={layout === 'owners' && selection?.type === 'owner' ? selection.id : undefined}
+                hasFilters={filters.length > 0}
+                filtered={browsedGroup.ownerId ? filteredOwnerId === browsedGroup.ownerId : namespace === browsedGroup.namespace}
+                onSelect={browsedGroup.containsOwners ? browseGroup : resources ? selectPod : selectOwner}
+                onHover={(id, over) => hoverBrowserRow(browsedGroup.id, id, over)}
+                onBack={browseGroup} onFilter={() => filterToGroup(browsedGroup)} onClose={() => setBrowsedGroupId(undefined)} />
+            )}
+            {selectedPod && (
+              <PodDetails pod={selectedPod} close={clearPod} direction={podDirection} onFilter={addFilter} onDirection={next => {
+                setPodDirection(next);
+                setFlowLimit(pageSize);
+              }} />
+            )}
+            {showTrafficTable && <>
+            <div className="flows-header">
+              <div className="section-heading"><h2 id="traffic-title">{dnsMode ? 'DNS flows' : selectedPod ? 'Pod traffic' : 'Traffic flows'}{flowQuery.trim() && ' (filtered)'}</h2><span className="flow-count">{ranked.length}</span></div>
+              <div className="metric-controls" role="group" aria-label="Flow metric" ref={flowMetricControls}>
+                {metrics.map(({ id, name, icon: Icon }) => (
+                  <button type="button" key={id} aria-pressed={metric === id} onClick={() => selectMetric(id)}><Icon size={14} /> {name}</button>
+                ))}
+              </div>
+              <div className="flow-filter-row">
+                <div className="traffic-scope">
+                  <label htmlFor="traffic-filter">Quick filters</label>
+                  <select id="traffic-filter" value={trafficFilter} onChange={event => setTrafficFilter(event.target.value as TrafficFilter)}>
+                    <option value="all">None</option>
+                    {metric === 'traffic' && <><option value="top-100">Top 100</option><option value="bottom-100">Bottom 100</option></>}
+                    {metric === 'drops' && <><option value="top-drops-100">Top 100</option><option value="bottom-drops-100">Bottom 100</option></>}
+                    {metric === 'latency' && <><option value="top-latency-100">Top 100</option><option value="bottom-latency-100">Bottom 100</option></>}
+                    {metric === 'dns' && <><option value="top-dns-100">Top 100</option><option value="dns-without-errors">Without errors</option><option value="dns-with-errors">With errors</option></>}
+                  </select>
+                </div>
+                <ListControls query={flowQuery} onQueryChange={query => { setFlowQuery(query); setFlowLimit(pageSize); }}
+                  sort={flowSort} onSortChange={sort => { setFlowSort(sort); setFlowLimit(pageSize); }}
+                  sortOptions={[{ id: 'count-desc', name: `${metric === 'traffic' ? 'Traffic' : metric === 'drops' ? 'Drops' : metric === 'latency' ? 'Latency' : 'DNS latency'} high–low` }, { id: 'count-asc', name: `${metric === 'traffic' ? 'Traffic' : metric === 'drops' ? 'Drops' : metric === 'latency' ? 'Latency' : 'DNS latency'} low–high` }, { id: 'name', name: 'Endpoints A–Z' }, { id: 'name-desc', name: 'Endpoints Z–A' }]}
+                  placeholder="Search flows" label="Search traffic flows" />
+              </div>
+            </div>
+            {selectedLink && !inspectedFlow && (
+              <RouteDetails key={selectedLink.route.id} route={selectedLink.route} focusedFlow={selectedLink.flow}
+                metric={metric} close={() => setSelection(null)} resources={showResourceEndpoints} onFlow={selectFlow} onFilter={addFilter}
+                onHover={(id, hovered) => setHoveredFlowId(current => hovered ? id : current === id ? undefined : current)} />
+            )}
+            {inspectedFlow && <FlowDetails flow={inspectedFlow} close={() => setSelection(null)} resources={showResourceEndpoints} onPod={selectPod} />}
+            </>}
+            {selection?.type === 'namespace' && <>
+              <NamespaceDetails name={selection.id} close={() => setSelection(null)} onOwnerFilter={id => {
+              const owner = ownerById.get(id);
+              if (owner) addFilter(ownerOption(owner));
+            }}
+              page={namespacePage} onPage={page => namespaceChildrenMode === 'all'
+                ? setNamespaceNestedPage({ namespace: selection.id, index: page })
+                : setNamespaceChildPage({ namespace: selection.id, index: page })}
+              pageSize={namespaceChildrenPageSize}
+              onPodFilter={filterPod}
+              onHover={(id, over) => hoverBrowserRow(selection.id, id, over)} content={namespaceChildrenMode}
+              hasFilters={filters.length > 0} filteredOwnerIds={inventory?.owners} filteredPodIds={inventory?.pods}
+              query={namespaceContentQuery} onQueryChange={query => { setNamespaceContentQuery(query); setNamespaceChildPage({ namespace: selection.id, index: 0 }); setNamespaceNestedPage({ namespace: selection.id, index: 0 }); }}
+              sort={namespaceContentSort} onSortChange={sort => { setNamespaceContentSort(sort); setNamespaceChildPage({ namespace: selection.id, index: 0 }); setNamespaceNestedPage({ namespace: selection.id, index: 0 }); }}
+              filtered={namespace === selection.id} onFilter={() => addFilter({ kind: 'namespace', id: selection.id, name: selection.id, detail: '' })}
+              modeControls={<ChildrenModeControls options={[{ id: 'all', name: 'All' }, { id: 'owners', name: 'Owners' }, { id: 'resources', name: 'Resources' }]}
+                value={namespaceChildrenMode} onChange={value => setNamespaceChildrenMode(value as 'owners' | 'resources')} />} />
+            </>}
+            {selection?.type === 'owner' && <OwnerDetails id={selection.id} close={() => setSelection(null)} onPod={filterPod}
+              podPage={ownerPage} pageSize={ownerChildrenPageSize} onPodPage={page => setOwnerPodPage({ ownerId: selection.id, index: page })}
+              onPodHover={(id, over) => hoverBrowserRow(selection.id, id, over)}
+              query={ownerPodQuery} onQueryChange={query => { setOwnerPodQuery(query); setOwnerPodPage({ ownerId: selection.id, index: 0 }); }}
+              sort={ownerPodSort} onSortChange={sort => { setOwnerPodSort(sort); setOwnerPodPage({ ownerId: selection.id, index: 0 }); }}
+              hasFilters={filters.length > 0} filteredPodIds={inventory?.pods}
+              filtered={filteredOwnerId === selection.id} onFilter={addFilter} />}
+            {selectedPeer && (
+              <section className="inspector" aria-labelledby="peer-details-title">
+                <div className="section-heading">
+                  <h2 id="peer-details-title">{selectedPeer.name}</h2>
+                  <button className="icon-button" type="button" aria-label="Close details" onClick={() => setSelection(null)}><X size={17} /></button>
+                </div>
+                <dl className="details">
+                  <div><dt>IP address</dt><dd><button className="endpoint-button" type="button" onClick={() => addFilter({ kind: 'ip', id: selectedPeer.ip, name: selectedPeer.ip, detail: selectedPeer.name })}>{selectedPeer.ip}</button></dd></div>
+                  <div><dt>Category</dt><dd>{selectedPeer.category}</dd></div>
+                  <div><dt>Traffic</dt><dd>{peerTraffic}</dd></div>
+                </dl>
+              </section>
+            )}
+            {showTrafficTable && <>
+            <ol className="flow-list">
+              {ranked.slice(0, visibleFlowLimit).map(flow => (
+                <li key={flow.id}>
+                  <FlowRow flow={flow} metric={metric} showPods={Boolean(selectedPod)} resources={showResourceEndpoints}
+                    active={selectedFlow?.id === flow.id} onInspect={selectFlow} onFilter={addFilter}
+                    onHover={(id, hovered) => setHoveredFlowId(current => hovered ? id : current === id ? undefined : current)} />
+                </li>
+              ))}
+            </ol>
+            {ranked.length === 0 && <p className="panel-empty">{dnsMode ? 'No DNS flows for this selection.' : 'No observed flows for this selection.'}</p>}
+            {visibleFlowLimit < ranked.length && (
+              <button className="more-button" type="button" onClick={() => setFlowLimit(visibleFlowLimit + pageSize)}>
+                Show more flows ({visibleFlowLimit} of {ranked.length})
+              </button>
+            )}
+            </>}
+          </aside>
+        </div>
+
+      </main>
+    </>
+  );
+}
