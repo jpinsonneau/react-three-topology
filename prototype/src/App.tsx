@@ -1,10 +1,10 @@
 import {
-  ChevronsUpDown,
+  ChevronsUpDown, Cpu,
   Activity, ArrowDownUp, ArrowRight, Box, Boxes, CircleHelp, Crosshair, Gauge,
-  ChevronDown, ChevronUp, Eye, EyeOff, Layers3, Network, Pause, Play, RefreshCw, Search, Server, Square, TriangleAlert, X,
+  Check, ChevronDown, ChevronUp, Eye, EyeOff, Layers3, MemoryStick, Network, Pause, PersonStanding, Play, RefreshCw, Search, Server, Settings2, ShieldCheck, Square, TriangleAlert, X,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
-import { createContext, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Scene } from './Scene';
 import { NodeFloorBrowser } from './NodeFloorBrowser';
@@ -18,7 +18,7 @@ import type { FilterOption } from './filters';
 import { TopologySearch } from './TopologySearch';
 import type { ChildMode, FloorPage, NamespaceDirection, Route } from './map';
 import type { SiteGroup, SiteGrouping } from './site-groups';
-import { compareFlows, dnsSeverity, formatRate, summarizeDns } from './topology';
+import { compareFlows, dnsSeverity, formatBytes, formatCompactNumber, formatCpu, formatMilliseconds, formatPacketsPerSecond, formatRate, summarizeDns, summarizeTls } from './topology';
 import type { FlowSide, Layout, Metric, Pod, Topology, TrafficFilter, TrafficFlow, TrafficScope } from './topology';
 import { defaultSnapshot, generateMockSnapshot } from './mock-data';
 import { endpointColors } from './pod-layout';
@@ -28,18 +28,22 @@ import { ListControls } from './ListControls';
 import { filterAndSort } from './list-utils';
 import type { ListSort } from './list-utils';
 import { childPageSizes, pageSizeControlWidth, resolveSmartPageSize, smartPageSize } from './page-size';
+import { kubernetesDataSourceEnabled, loadKubernetesSnapshot, loadObservedSnapshot } from './kubernetes';
+import type { KubernetesCapabilities, QueryProgress } from './kubernetes';
 
 const metrics = [
   { id: 'traffic', name: 'Traffic', icon: Activity },
   { id: 'drops', name: 'Drops', icon: TriangleAlert },
   { id: 'latency', name: 'Latency', icon: Gauge },
   { id: 'dns', name: 'DNS', icon: Search },
+  { id: 'tls', name: 'TLS', icon: ShieldCheck },
 ] as const;
 
 function defaultTrafficFilter(metric: Metric): TrafficFilter {
   if (metric === 'drops') return 'top-drops-100';
   if (metric === 'latency') return 'top-latency-100';
   if (metric === 'dns') return 'top-dns-100';
+  if (metric === 'tls') return 'all';
   return 'top-100';
 }
 
@@ -55,12 +59,33 @@ const widthKey: Record<Metric, string> = {
   drops: 'Width marks affected flows',
   latency: 'Width shows TCP RTT',
   dns: 'Width shows DNS latency',
+  tls: 'Width shows TLS traffic',
 };
 
 type Selection = { type: 'flow' | 'owner' | 'namespace' | 'pod' | 'peer'; id: string } | { type: 'route'; route: Route; flow: TrafficFlow } | null;
 type PodDirection = 'both' | 'incoming' | 'outgoing';
 type OwnerPodPage = { ownerId: string; index: number };
 type NamespaceChildPage = { namespace: string; index: number };
+type DataSourceKind = 'mock' | 'kubernetes' | 'prometheus' | 'loki' | 'combined';
+type SourceSettings = { kubernetes: boolean; prometheus: boolean; loki: boolean };
+function dataSourceLabel(source: DataSourceKind) {
+  return source === 'kubernetes' ? 'Kubernetes' : source === 'prometheus' ? 'Prometheus' : source === 'loki' ? 'Loki' : source === 'combined' ? 'Prom + Loki' : 'Mock data';
+}
+function initialQueryProgress(settings: SourceSettings, mode: DataSourceKind = 'kubernetes'): QueryProgress[] {
+  if (mode === 'prometheus') return [{ id: 'prometheus-telemetry', source: 'prometheus', label: 'Query Prometheus / NetObserv metrics', status: 'pending' }];
+  if (mode === 'loki') return [{ id: 'loki-telemetry', source: 'loki', label: 'Query Loki / NetObserv records', status: 'pending' }];
+  if (mode === 'combined') return [
+    { id: 'prometheus-telemetry', source: 'prometheus', label: 'Query Prometheus / NetObserv metrics', status: 'pending' },
+    { id: 'loki-telemetry', source: 'loki', label: 'Query Loki / NetObserv records', status: 'pending' },
+  ];
+  return [
+    { id: 'kubernetes-discovery', source: 'kubernetes', label: 'Discover Kubernetes and metrics APIs', status: 'pending' },
+    { id: 'kubernetes-inventory', source: 'kubernetes', label: 'Load nodes, namespaces, pods and owners', status: 'pending' },
+    { id: 'kubernetes-usage', source: 'kubernetes', label: 'Load CPU and memory usage', status: 'pending' },
+    ...(settings.prometheus ? [{ id: 'prometheus-telemetry', source: 'prometheus' as const, label: 'Query Prometheus / NetObserv metrics', status: 'pending' as const }] : []),
+    ...(settings.loki ? [{ id: 'loki-telemetry', source: 'loki' as const, label: 'Query Loki / NetObserv records', status: 'pending' as const }] : []),
+  ];
+}
 const podDirections = [
   { id: 'both', name: 'Both directions' },
   { id: 'incoming', name: 'Incoming' },
@@ -113,12 +138,13 @@ function FlowField({ option, onFilter, className = '' }: {
 function flowMetricValue(flow: TrafficFlow, metric: Metric) {
   switch (metric) {
     case 'traffic': return formatRate(flow.mbps);
-    case 'drops': return `${flow.drops}/s`;
-    case 'latency': return flow.rttMs === null ? 'Unavailable' : `${flow.rttMs} ms`;
+    case 'drops': return formatPacketsPerSecond(flow.drops);
+    case 'latency': return flow.rttMs === null ? 'Unavailable' : formatMilliseconds(flow.rttMs);
     case 'dns': {
       const latencyMs = flow.dns?.latencyMs;
-      return latencyMs == null ? 'Unavailable' : `${latencyMs} ms`;
+      return latencyMs == null ? 'Unavailable' : formatMilliseconds(latencyMs);
     }
+    case 'tls': return flow.tls?.packetTypes[0] ?? flow.tls?.versions[0] ?? 'TLS';
   }
 }
 
@@ -206,12 +232,31 @@ function FlowDetails({ flow, close, resources, onPod }: {
         <FlowEndpoint flow={flow} side="source" resources={resources} onPod={onPod} />
         <FlowEndpoint flow={flow} side="destination" resources={resources} onPod={onPod} />
         <div><dt>Rate</dt><dd>{formatRate(flow.mbps)}</dd></div>
-        <div><dt>Packet drops</dt><dd>{flow.drops}/s{flow.cause && <small className="issue-text">{flow.cause}</small>}</dd></div>
-        {(flow.rttMs !== null || !flow.dns) && <div><dt>TCP RTT p95</dt><dd>{flow.rttMs === null ? 'Unavailable' : `${flow.rttMs} ms`}<small>{flow.rttSamples.toLocaleString()} samples</small></dd></div>}
+        <div><dt>Packet drops</dt><dd>{formatPacketsPerSecond(flow.drops)}{flow.cause && <small className="issue-text">{flow.cause}</small>}</dd></div>
+        {(flow.rttMs !== null || !flow.dns) && <div><dt>TCP RTT p95</dt><dd>{flow.rttMs === null ? 'Unavailable' : formatMilliseconds(flow.rttMs)}<small>{flow.rttSamples.toLocaleString()} samples</small></dd></div>}
         {flow.dns && <>
           {flow.dns.name && <div><dt>DNS name</dt><dd>{flow.dns.name}</dd></div>}
+          {flow.dns.queryType && <div><dt>DNS query type</dt><dd>{flow.dns.queryType}</dd></div>}
           <div><dt>DNS response</dt><dd>{flow.dns.responseCode}</dd></div>
-          <div><dt>DNS latency</dt><dd>{flow.dns.latencyMs === null ? 'Unavailable' : `${flow.dns.latencyMs} ms`}</dd></div>
+          <div><dt>DNS latency</dt><dd>{flow.dns.latencyMs === null ? 'Unavailable' : formatMilliseconds(flow.dns.latencyMs)}</dd></div>
+        </>}
+        {flow.loki && <>
+          {flow.loki.protocol && <div><dt>Protocol</dt><dd>{flow.loki.protocol}</dd></div>}
+          {(flow.loki.sourcePort != null || flow.loki.destinationPort != null) && <div><dt>Ports</dt><dd>{flow.loki.sourcePort ?? '—'} → {flow.loki.destinationPort ?? '—'}</dd></div>}
+          {(flow.loki.bytes != null || flow.loki.packets != null) && <div><dt>Packets / bytes</dt><dd>{flow.loki.packets?.toLocaleString() ?? '—'} · {flow.loki.bytes == null ? '—' : formatBytes(flow.loki.bytes)}</dd></div>}
+          {flow.loki.interfaces.length > 0 && <div><dt>Interfaces</dt><dd>{flow.loki.interfaces.join(', ')}</dd></div>}
+          {flow.loki.networkNames.length > 0 && <div><dt>Networks</dt><dd>{flow.loki.networkNames.join(', ')}</dd></div>}
+          {flow.loki.flags.length > 0 && <div><dt>TCP flags</dt><dd>{flow.loki.flags.join(', ')}</dd></div>}
+          {flow.loki.dropCause && <div><dt>Drop cause</dt><dd>{flow.loki.dropCause}</dd></div>}
+          {flow.loki.dropState && <div><dt>Drop state</dt><dd>{flow.loki.dropState}</dd></div>}
+          {flow.loki.dscp != null && <div><dt>DSCP</dt><dd>{flow.loki.dscp}</dd></div>}
+          {flow.loki.rttMs != null && <div><dt>Observed RTT</dt><dd>{formatMilliseconds(flow.loki.rttMs)}</dd></div>}
+        </>}
+        {flow.tls && <>
+          {flow.tls.versions.length > 0 && <div><dt>TLS version</dt><dd>{flow.tls.versions.join(', ')}</dd></div>}
+          {flow.tls.flags.length > 0 && <div><dt>TLS flags</dt><dd>{flow.tls.flags.join(', ')}</dd></div>}
+          {flow.tls.groups.length > 0 && <div><dt>TLS group</dt><dd>{flow.tls.groups.join(', ')}</dd></div>}
+          {flow.tls.packetTypes.length > 0 && <div><dt>TLS packet type</dt><dd>{flow.tls.packetTypes.join(', ')}</dd></div>}
         </>}
       </dl>
     </section>
@@ -340,9 +385,9 @@ function NamespaceDetails({ name, close, onOwnerFilter, onPodFilter, onFilter, f
   );
 }
 
-function PodDetails({ pod, close, direction, onDirection, onFilter }: {
+function PodDetails({ pod, close, direction, onDirection, onFilter, showDirection }: {
   pod: Pod; close: () => void; direction: PodDirection; onDirection: (direction: PodDirection) => void;
-  onFilter: (option: FilterOption) => void;
+  onFilter: (option: FilterOption) => void; showDirection: boolean;
 }) {
   const { ownerById, nodeById } = useContext(SnapshotContext);
   const owner = pod.ownerId ? ownerById.get(pod.ownerId) : undefined;
@@ -360,13 +405,15 @@ function PodDetails({ pod, close, direction, onDirection, onFilter }: {
           if (node) onFilter(nodeOption(node));
         }}>{pod.node}</button></dd></div>
         <div><dt>IP address</dt><dd><button className="endpoint-button" type="button" onClick={() => onFilter({ kind: 'ip', id: pod.ip, name: pod.ip, detail: pod.name })}>{pod.ip}</button></dd></div>
+        <div><dt>CPU</dt><dd>{formatCpu(pod.cpuCores)}</dd></div>
+        <div><dt>Memory</dt><dd>{formatBytes(pod.memoryBytes)}</dd></div>
         {owner && <div><dt>Owner</dt><dd><button className="endpoint-button" type="button" onClick={() => onFilter(ownerOption(owner))}>{owner.name}</button><small>{owner.kind}</small></dd></div>}
       </dl>
-      <div className="metric-controls" role="group" aria-label="Pod traffic direction">
+      {showDirection && <div className="metric-controls" role="group" aria-label="Pod traffic direction">
         {podDirections.map(({ id, name }) => (
           <button key={id} type="button" aria-pressed={direction === id} onClick={() => onDirection(id)}>{name}</button>
         ))}
-      </div>
+      </div>}
     </section>
   );
 }
@@ -377,6 +424,7 @@ function RouteDetails({ route, focusedFlow, metric, close, resources, onFlow, on
 }) {
   const [limit, setLimit] = useState(pageSize);
   const dnsSummary = metric === 'dns' ? summarizeDns(route.flows) : undefined;
+  const tlsSummary = metric === 'tls' ? summarizeTls(route.flows) : undefined;
   const ranked = useMemo(() => [focusedFlow, ...route.flows.filter(flow => flow !== focusedFlow).sort(compareFlows(metric))],
     [route.flows, metric, focusedFlow]);
   return (
@@ -390,11 +438,15 @@ function RouteDetails({ route, focusedFlow, metric, close, resources, onFlow, on
         <div><dt>Source</dt><dd>{route.source.name}</dd></div>
         <div><dt>Destination</dt><dd>{route.destination.name}</dd></div>
         <div><dt>Throughput</dt><dd>{formatRate(route.mbps)} · {route.flows.length} {route.flows.length === 1 ? 'flow' : 'flows'}</dd></div>
-        <div><dt>Packet drops</dt><dd>{route.drops}/s</dd></div>
+        <div><dt>Packet drops</dt><dd>{formatPacketsPerSecond(route.drops)}</dd></div>
         {dnsSummary ? <>
-          <div><dt>DNS p95 latency</dt><dd>{dnsSummary.p95Ms === null ? 'Unavailable' : `${dnsSummary.p95Ms} ms`}</dd></div>
+          <div><dt>DNS p95 latency</dt><dd>{dnsSummary.p95Ms === null ? 'Unavailable' : formatMilliseconds(dnsSummary.p95Ms)}</dd></div>
           <div><dt>DNS responses</dt><dd>{dnsResponseSummary(dnsSummary)}</dd></div>
-        </> : <div><dt>Highest flow p95</dt><dd>{route.rttMs === null ? 'Unavailable' : `${route.rttMs} ms TCP RTT`}</dd></div>}
+        </> : tlsSummary ? <>
+          <div><dt>TLS flows</dt><dd>{tlsSummary.count}</dd></div>
+          {tlsSummary.versions.length > 0 && <div><dt>TLS versions</dt><dd>{tlsSummary.versions.join(', ')}</dd></div>}
+          {tlsSummary.packetTypes.length > 0 && <div><dt>TLS packet types</dt><dd>{tlsSummary.packetTypes.join(', ')}</dd></div>}
+        </> : <div><dt>Highest flow p95</dt><dd>{route.rttMs === null ? 'Unavailable' : `${formatMilliseconds(route.rttMs)} TCP RTT`}</dd></div>}
       </dl>
       <div className="route-members">
         <h4>Flows on this link</h4>
@@ -413,15 +465,189 @@ function RouteDetails({ route, focusedFlow, metric, close, resources, onFlow, on
 }
 
 export function App() {
-  const [snapshot, setSnapshot] = useState(defaultSnapshot);
+  const kubernetesAvailable = kubernetesDataSourceEnabled();
+  const [dataSource, setDataSource] = useState<DataSourceKind>(() => kubernetesAvailable ? 'kubernetes' : 'mock');
+  const [sourceSettings, setSourceSettings] = useState<SourceSettings>({ kubernetes: kubernetesAvailable, prometheus: true, loki: true });
+  const [snapshot, setSnapshot] = useState<Topology | null>(() => kubernetesAvailable ? null : defaultSnapshot);
+  const [capabilities, setCapabilities] = useState<KubernetesCapabilities>();
+  const [connectionError, setConnectionError] = useState<string>();
+  const [loading, setLoading] = useState(kubernetesAvailable);
+  const [queryProgress, setQueryProgress] = useState<QueryProgress[]>(() => kubernetesAvailable ? initialQueryProgress(sourceSettings) : []);
+
+  const loadCluster = useCallback(async () => {
+    if (dataSource === 'mock') return;
+    setLoading(true);
+    setQueryProgress(initialQueryProgress(sourceSettings, dataSource));
+    try {
+      const onQueryProgress = (progress: QueryProgress) => setQueryProgress(current => {
+        const index = current.findIndex(item => item.id === progress.id);
+        if (index < 0) return [...current, progress];
+        const next = [...current]; next[index] = progress; return next;
+      });
+      const result = dataSource === 'kubernetes'
+        ? await loadKubernetesSnapshot({ prometheus: sourceSettings.prometheus, loki: sourceSettings.loki, onQueryProgress })
+        : await loadObservedSnapshot(dataSource, { onQueryProgress });
+      setSnapshot(result.snapshot);
+      setCapabilities(result.capabilities);
+      setConnectionError(undefined);
+    } catch (error) {
+      setConnectionError(error instanceof Error ? error.message : 'Unable to load Kubernetes data');
+    } finally {
+      setLoading(false);
+    }
+  }, [dataSource, kubernetesAvailable, sourceSettings]);
+
+  useEffect(() => {
+    if (dataSource !== 'mock') void loadCluster();
+  }, [dataSource, loadCluster]);
+
+  function applyDataSourceSettings(next: DataSourceKind, nextSettings: SourceSettings) {
+    setConnectionError(undefined);
+    const lokiAvailable = Boolean(capabilities?.lokiApi ?? capabilities?.netobserv);
+    const effectiveSource = next === 'mock'
+      ? 'mock'
+      : nextSettings.kubernetes && kubernetesAvailable
+        ? 'kubernetes'
+        : nextSettings.prometheus && capabilities?.prometheusApi
+          ? (nextSettings.loki && lokiAvailable ? 'combined' : 'prometheus')
+          : nextSettings.loki && lokiAvailable
+            ? 'loki'
+            : 'mock';
+    const settingsUnchanged = sourceSettings.kubernetes === nextSettings.kubernetes && sourceSettings.prometheus === nextSettings.prometheus && sourceSettings.loki === nextSettings.loki;
+    if (effectiveSource === dataSource && settingsUnchanged) return;
+    setSourceSettings(nextSettings);
+    setDataSource(effectiveSource);
+    if (effectiveSource === 'mock') {
+      setLoading(false);
+      setSnapshot(generateMockSnapshot());
+    } else {
+      // Keep the current scene during a refresh so the progress overlay can
+      // show query completion without flashing back to a blank screen.
+      if (dataSource !== 'kubernetes') setSnapshot(null);
+      setLoading(true);
+    }
+  }
+
+  if (!snapshot) {
+    return <DataSourceState loading={loading} error={connectionError} queries={queryProgress} onRetry={() => void loadCluster()} />;
+  }
+
   return (
     <SnapshotContext.Provider value={snapshot}>
-      <TopologyViewer onRegenerate={() => setSnapshot(generateMockSnapshot())} />
+      <TopologyViewer dataSource={dataSource} capabilities={capabilities} connectionError={connectionError} loading={loading} queryProgress={queryProgress}
+        kubernetesAvailable={kubernetesAvailable} sourceSettings={sourceSettings} onApplyDataSourceSettings={applyDataSourceSettings}
+        onRegenerate={() => dataSource === 'mock' ? setSnapshot(generateMockSnapshot()) : void loadCluster()} />
     </SnapshotContext.Provider>
   );
 }
 
-function TopologyViewer({ onRegenerate }: { onRegenerate: () => void }) {
+function DataSourceState({ loading, error, queries, onRetry }: { loading: boolean; error?: string; queries: QueryProgress[]; onRetry: () => void }) {
+  if (!error) return <main className="data-source-state" aria-live="polite"><QueryLoadingOverlay queries={queries} /></main>;
+  return (
+    <main className="data-source-state" aria-live="polite">
+      <section className="data-source-state-card" role={error ? 'alert' : 'status'}>
+        <RefreshCw size={22} aria-hidden="true" />
+        <h1>Unable to load Kubernetes data</h1>
+        <p>{error}</p>
+        <button type="button" onClick={onRetry}>Retry</button>
+      </section>
+    </main>
+  );
+}
+
+function QueryLoadingOverlay({ queries }: { queries: QueryProgress[] }) {
+  const completed = queries.filter(query => query.status === 'done').length;
+  const total = queries.length;
+  const pending = queries.find(query => query.status === 'running') ?? queries.find(query => query.status === 'pending');
+  return <div className="query-loading-overlay" role="status" aria-live="polite">
+    <section className="query-loading-card">
+      <div className="query-loading-heading"><RefreshCw className="data-source-spinner" size={18} /><div><strong>Loading cluster data</strong><small>{completed} of {total || 1} query groups complete</small></div></div>
+      <div className="query-progress-track"><span style={{ width: `${total ? (completed / total) * 100 : 8}%` }} /></div>
+      <ul className="query-progress-list">{queries.map(query => <li key={query.id} data-status={query.status}>
+        <span className="query-progress-icon">{query.status === 'done' ? <Check size={13} /> : query.status === 'running' ? <RefreshCw className="data-source-spinner" size={12} /> : query.status === 'error' ? '!' : '·'}</span>
+        <span>{query.label}</span><small>{query.status}</small>
+      </li>)}</ul>
+      <p>{pending ? `${pending.label}…` : 'Finalizing topology…'}</p>
+    </section>
+  </div>;
+}
+
+const sourceQueries = {
+  kubernetes: [
+    'GET /version, /api/v1, /apis (capability discovery)',
+    'GET /api/v1/nodes, /api/v1/namespaces, /api/v1/pods',
+    'GET /apis/apps/v1/{deployments,daemonsets,statefulsets,replicasets}',
+    'GET /apis/batch/v1/{jobs,cronjobs}',
+    'GET /apis/metrics.k8s.io/{version}/{nodes,pods} (when available)',
+  ],
+  prometheus: [
+    'GET /api/v1/label/__name__/values (capability discovery)',
+    'GET /api/v1/query (NetObserv traffic, drops, RTT, DNS, external metrics)',
+  ],
+  loki: [
+    'GET /loki/api/v1/query_range?query={service_name="netobserv-flowcollector"}',
+    'Used to enrich flows with TLS, DNS names, external IPs, and packet metadata',
+  ],
+} as const;
+
+function DataSourceSettings({ open, onClose, dataSource, sourceSettings, kubernetesAvailable, capabilities, onApply }: {
+  open: boolean;
+  onClose: () => void;
+  dataSource: DataSourceKind;
+  sourceSettings: SourceSettings;
+  kubernetesAvailable: boolean;
+  capabilities?: KubernetesCapabilities;
+  onApply: (dataSource: DataSourceKind, sourceSettings: SourceSettings) => void;
+}) {
+  const [draftDataSource, setDraftDataSource] = useState<DataSourceKind>(dataSource === 'mock' ? 'mock' : 'kubernetes');
+  const [draftSourceSettings, setDraftSourceSettings] = useState(sourceSettings);
+  useEffect(() => {
+    if (open) {
+      setDraftDataSource(dataSource === 'mock' ? 'mock' : 'kubernetes');
+      setDraftSourceSettings(sourceSettings);
+    }
+  }, [open, dataSource, sourceSettings]);
+  const closeAndApply = () => { onApply(draftDataSource, draftSourceSettings); onClose(); };
+  const setSource = (key: keyof SourceSettings, enabled: boolean) => setDraftSourceSettings({ ...draftSourceSettings, [key]: enabled });
+  const modeAvailable = (mode: DataSourceKind) => mode === 'mock' || (mode === 'kubernetes' && kubernetesAvailable);
+  if (!open) return null;
+  return <div className="modal-backdrop" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) closeAndApply(); }}>
+    <section className="data-source-modal" role="dialog" aria-modal="true" aria-labelledby="data-source-title">
+      <header className="data-source-modal-header"><div><h2 id="data-source-title">Data sources</h2><p>Choose where inventory and telemetry are read from.</p></div><button type="button" className="icon-button" aria-label="Close data source settings" onClick={closeAndApply}><X size={17} /></button></header>
+      <div className="data-source-options">
+        {(['kubernetes', 'mock'] as DataSourceKind[]).map(mode => <label key={mode} className={`data-source-option${draftDataSource === mode ? ' selected' : ''}${!modeAvailable(mode) ? ' disabled' : ''}`}>
+          <input type="radio" name="topology-data-source" checked={draftDataSource === mode} disabled={!modeAvailable(mode)} onChange={() => setDraftDataSource(mode)} />
+          <span><strong>{mode === 'kubernetes' ? 'Kubernetes cluster' : 'Mock data'}</strong><small>{mode === 'kubernetes' ? (kubernetesAvailable ? 'Use the cluster and selected telemetry sources below' : 'Not included in this build') : 'Generated locally in the browser'}</small></span>
+        </label>)}
+      </div>
+      <h3 className="data-source-section-title">Cluster telemetry sources</h3>
+      <div className="source-toggles">
+        {(Object.keys(sourceQueries) as Array<keyof typeof sourceQueries>).map(source => {
+          const sourceName = source === 'kubernetes' ? 'Kubernetes API' : source === 'prometheus' ? 'Prometheus / NetObserv' : 'Loki / NetObserv records';
+          const available = source === 'kubernetes' ? kubernetesAvailable : source === 'prometheus' ? Boolean(capabilities?.prometheusApi) : Boolean(capabilities?.lokiApi ?? capabilities?.netobserv);
+          const description = source === 'kubernetes'
+            ? 'Inventory, owners, placements, CPU and memory'
+            : source === 'prometheus'
+              ? (available ? 'Traffic, drops, RTT, DNS and external metrics' : 'Unavailable or not detected yet')
+              : (available ? 'TLS, DNS names, IPs and packet metadata' : 'Available when NetObserv is detected');
+          return <div className="source-toggle-group" key={source}>
+            <label className={`source-toggle${!available ? ' disabled' : ''}`}><input type="checkbox" checked={draftSourceSettings[source]} disabled={!available} onChange={event => setSource(source, event.target.checked)} /><span><strong>{sourceName}</strong><small>{description}</small></span></label>
+            <details className="source-query-details" open>
+              <summary><span>Queries</span><small>{draftSourceSettings[source] ? 'enabled' : 'disabled'}</small></summary>
+              <ul>{sourceQueries[source].map(query => <li key={query}>{query}</li>)}</ul>
+            </details>
+          </div>;
+        })}
+      </div>
+      <footer className="data-source-modal-footer"><button type="button" className="secondary-button" onClick={onClose}>Cancel</button><button type="button" className="primary-button" onClick={closeAndApply}>Apply and reload</button></footer>
+    </section>
+  </div>;
+}
+
+function TopologyViewer({ onRegenerate, dataSource, capabilities, connectionError, loading, queryProgress, kubernetesAvailable, sourceSettings, onApplyDataSourceSettings }: {
+  onRegenerate: () => void; dataSource: DataSourceKind; capabilities?: KubernetesCapabilities; connectionError?: string; loading: boolean; queryProgress: QueryProgress[];
+  kubernetesAvailable: boolean; sourceSettings: SourceSettings; onApplyDataSourceSettings: (dataSource: DataSourceKind, sourceSettings: SourceSettings) => void;
+}) {
   const snapshot = useContext(SnapshotContext);
   const { nodeById, flows, endpoint, flowDirection,
     ownerById, podById, namespaceByName } = snapshot;
@@ -448,6 +674,9 @@ function TopologyViewer({ onRegenerate }: { onRegenerate: () => void }) {
   const [showChildPreviews, setShowChildPreviews] = useState(true);
   const [showKeyboardHelp, setShowKeyboardHelp] = useState(false);
   const [showDebugStats, setShowDebugStats] = useState(false);
+  const [showDataSourceSettings, setShowDataSourceSettings] = useState(false);
+  const [summaryCollapsed, setSummaryCollapsed] = useState(false);
+  const [refreshInterval, setRefreshInterval] = useState(0);
   const [cameraMode, setCameraMode] = useState<'overview' | 'first-person'>('overview');
   const [metric, setMetric] = useState<Metric>('traffic');
   const [filters, setFilters] = useState<FilterOption[]>([]);
@@ -485,8 +714,9 @@ function TopologyViewer({ onRegenerate }: { onRegenerate: () => void }) {
   const flowMetricControls = useRef<HTMLDivElement>(null);
   const resources = layout === 'resources';
   const dnsMode = metric === 'dns';
+  const tlsMode = metric === 'tls';
   const grouping = resources ? resourceGrouping : layout === 'owners' ? ownerGrouping : layout === 'nodes' ? nodeGrouping : 'none';
-  const mapMetric = resources || dnsMode ? metric : 'traffic';
+  const mapMetric = resources || dnsMode || tlsMode ? metric : 'traffic';
   const inventoryFilters = filters.filter(isInventoryFilter);
   const namespace = inventoryFilters.find(filter => filter.kind === 'namespace')?.id ?? 'all';
   const filteredOwnerId = inventoryFilters.find(filter => filter.kind === 'owner')?.id;
@@ -531,18 +761,19 @@ function TopologyViewer({ onRegenerate }: { onRegenerate: () => void }) {
     }
     if (trafficFilter === 'dns-without-errors') return directionFlows.filter(flow => flow.dns?.responseCode === 'NOERROR');
     if (trafficFilter === 'dns-with-errors') return directionFlows.filter(flow => Boolean(flow.dns && flow.dns.responseCode !== 'NOERROR'));
+    if (trafficFilter === 'top-tls-100') return directionFlows.filter(flow => flow.tls).sort((a, b) => b.mbps - a.mbps).slice(0, 100);
     return directionFlows;
   }, [directionFlows, trafficFilter]);
   const cardFlows = directionFlows;
-  const scopedFlows = useMemo(() => dnsMode ? quickFilterFlows.filter(flow => flow.dns) : quickFilterFlows, [dnsMode, quickFilterFlows]);
+  const scopedFlows = useMemo(() => dnsMode ? quickFilterFlows.filter(flow => flow.dns) : tlsMode ? quickFilterFlows.filter(flow => flow.tls) : quickFilterFlows, [dnsMode, tlsMode, quickFilterFlows]);
   const visibleFlows = useMemo(() => filterAndSort(scopedFlows, flowQuery, flowSort,
     flow => `${flow.source} ${flow.destination}`,
     flow => {
       const source = endpoint(flow.source);
       const destination = endpoint(flow.destination);
-      return `${flow.id} ${source.name} ${destination.name} ${flow.sourceIp} ${flow.destinationIp} ${flowDirection(flow)} ${source.kind === 'workload' ? `${source.namespace} ${source.node.name}` : source.category} ${destination.kind === 'workload' ? `${destination.namespace} ${destination.node.name}` : destination.category} ${flow.dns?.responseCode ?? ''} ${flow.dns?.name ?? ''}`;
+      return `${flow.id} ${source.name} ${destination.name} ${flow.sourceIp} ${flow.destinationIp} ${flowDirection(flow)} ${source.kind === 'workload' ? `${source.namespace} ${source.node.name}` : source.category} ${destination.kind === 'workload' ? `${destination.namespace} ${destination.node.name}` : destination.category} ${flow.dns?.responseCode ?? ''} ${flow.dns?.name ?? ''} ${flow.dns?.queryType ?? ''} ${flow.loki?.protocol ?? ''} ${flow.loki?.sourcePort ?? ''} ${flow.loki?.destinationPort ?? ''} ${flow.loki?.interfaces.join(' ') ?? ''} ${flow.loki?.flags.join(' ') ?? ''} ${flow.loki?.dropCause ?? ''}`;
     },
-    flow => ({ count: metric === 'traffic' ? flow.mbps : metric === 'drops' ? flow.drops : metric === 'latency' ? (flow.rttMs ?? -1) : (flow.dns?.latencyMs ?? -1) })),
+      flow => ({ count: metric === 'traffic' ? flow.mbps : metric === 'drops' ? flow.drops : metric === 'latency' ? (flow.rttMs ?? -1) : metric === 'dns' ? (flow.dns?.latencyMs ?? -1) : Number(Boolean(flow.tls)) })),
   [scopedFlows, flowQuery, flowSort, metric, endpoint, flowDirection]);
   const inventory = useMemo(() => filteredInventory(snapshot, filters, scopedFlows), [snapshot, filters, scopedFlows]);
   const showResourceEndpoints = resources || Boolean(inventory?.selectedIp);
@@ -578,14 +809,14 @@ function TopologyViewer({ onRegenerate }: { onRegenerate: () => void }) {
     return result;
   }, [selection, focusedFlow, selectedPod, endpoint]);
   const map = useMemo(() => buildMap(snapshot, layout, mapNamespace, visibleFlows, activeOwners, {
-    showIdlePeers: !dnsMode && !filters.length && trafficScope === 'all' && trafficFilter === 'all', floorPage: activeFloorPage, selectedPod, focusedFlow, metric: mapMetric,
+    showIdlePeers: !dnsMode && !tlsMode && !filters.length && trafficScope === 'all' && trafficFilter === 'all', floorPage: activeFloorPage, selectedPod, focusedFlow, metric: mapMetric,
     inventory, grouping, namespaceChildPage: namespaceChildPage ?? undefined,
     childMode: layout === 'nodes' ? nodeChildrenMode : layout === 'namespaces' ? namespaceChildrenMode : undefined,
     namespacePageSize: layout === 'nodes' ? nodeNamespacePageSize : undefined, childPageSize: layout === 'nodes' ? nodeChildrenPageSize : undefined,
     namespaceChildPageSize: layout === 'namespaces' ? namespaceChildrenPageSize : undefined, ownerPageSize: layout === 'owners' ? ownerChildrenPageSize : undefined,
     showPreview: showChildPreviews, namespaceNestedPage: namespaceNestedPage ?? undefined, nodeNestedPage,
     nodeNamespaceQuery, nodeNamespaceSort, nodeChildQuery, nodeChildSort, namespaceContentQuery, namespaceContentSort, ownerPodQuery, ownerPodSort }),
-  [snapshot, layout, mapNamespace, visibleFlows, activeOwners, dnsMode, filters.length, trafficScope, trafficFilter, activeFloorPage, selectedPod, focusedFlow, mapMetric,
+  [snapshot, layout, mapNamespace, visibleFlows, activeOwners, dnsMode, tlsMode, filters.length, trafficScope, trafficFilter, activeFloorPage, selectedPod, focusedFlow, mapMetric,
     inventory, grouping, namespaceChildPage, nodeChildrenMode, namespaceChildrenMode, nodeNamespacePageSize, nodeChildrenPageSize,
     namespaceChildrenPageSize, ownerChildrenPageSize, namespaceNestedPage, nodeNestedPage, showChildPreviews,
     nodeNamespaceQuery, nodeNamespaceSort, nodeChildQuery, nodeChildSort, namespaceContentQuery, namespaceContentSort, ownerPodQuery, ownerPodSort]);
@@ -621,7 +852,9 @@ function TopologyViewer({ onRegenerate }: { onRegenerate: () => void }) {
       floor => `${floor.namespace} ${floor.pods}`, floor => ({ count: floor.pods }));
   }, [browsingNode, floorsForNode, inventory, nodeNamespaceQuery, nodeNamespaceSort]);
   const selectedPeer = selection?.type === 'peer' ? snapshot.externals.find(peer => peer.id === selection.id) : undefined;
-  const showTrafficTable = !browsingNode && !browsedGroup && (!selection || selection.type === 'flow' || selection.type === 'route');
+  const hasNetworkMetrics = flows.length > 0;
+  const showTrafficTable = hasNetworkMetrics && !browsingNode && !browsedGroup && (!selection || selection.type === 'flow' || selection.type === 'route');
+  const hasSidePanelContent = Boolean(activeFloorPage || browsingNode || browsedGroup || selection || selectedPod);
   const peerSiteId = selectedPeer && (resources ? `ip:${selectedPeer.ip}` : selectedPeer.id);
   const peerTraffic = peerSiteId && map.sites.find(site => site.id === peerSiteId)?.detail;
   const pickedSiteId = peerSiteId ?? (layout === 'resources' && selection?.type === 'pod' ? selection.id :
@@ -671,6 +904,8 @@ function TopologyViewer({ onRegenerate }: { onRegenerate: () => void }) {
   const endpointRoles = new Set(map.highlights.values());
 
   const totalRate = cardFlows.reduce((total, flow) => total + flow.mbps, 0);
+  const securedRate = cardFlows.reduce((total, flow) => total + (flow.tls ? flow.mbps : 0), 0);
+  const securedTrafficPercent = totalRate > 0 ? securedRate / totalRate * 100 : null;
   const totalDrops = cardFlows.reduce((total, flow) => total + flow.drops, 0);
   const affected = cardFlows.filter(flow => flow.drops > 0).length;
   let flowRttSum = 0;
@@ -682,17 +917,48 @@ function TopologyViewer({ onRegenerate }: { onRegenerate: () => void }) {
   }
   const averageFlowRtt = measuredFlows ? flowRttSum / measuredFlows : null;
   const dnsSummary = useMemo(() => summarizeDns(cardFlows), [cardFlows]);
+  const tlsSummary = useMemo(() => summarizeTls(cardFlows), [cardFlows]);
+  const resourceUsage = useMemo(() => {
+    const scopedPods = inventory
+      ? snapshot.pods.filter(pod => inventory.pods.has(pod.id) || (pod.ownerId != null && inventory.owners.has(pod.ownerId)))
+      : snapshot.pods;
+    const scopedNodes = inventory
+      ? snapshot.nodes.filter(node => inventory.nodes.has(node.id))
+      : snapshot.nodes;
+    const podUsage = scopedPods.reduce((total, pod) => ({
+      cpuCores: total.cpuCores + (pod.cpuCores ?? 0),
+      memoryBytes: total.memoryBytes + (pod.memoryBytes ?? 0),
+      cpuCount: total.cpuCount + (pod.cpuCores == null ? 0 : 1),
+      memoryCount: total.memoryCount + (pod.memoryBytes == null ? 0 : 1),
+    }), { cpuCores: 0, memoryBytes: 0, cpuCount: 0, memoryCount: 0 });
+    if (podUsage.cpuCount || podUsage.memoryCount) return podUsage;
+    return scopedNodes.reduce((total, node) => ({
+      cpuCores: total.cpuCores + (node.cpuCores ?? 0),
+      memoryBytes: total.memoryBytes + (node.memoryBytes ?? 0),
+      cpuCount: total.cpuCount + (node.cpuCores == null ? 0 : 1),
+      memoryCount: total.memoryCount + (node.memoryBytes == null ? 0 : 1),
+    }), { cpuCores: 0, memoryBytes: 0, cpuCount: 0, memoryCount: 0 });
+  }, [snapshot.nodes, snapshot.pods, inventory]);
   const ingress = cardFlows.reduce((total, flow) => total + (flowDirection(flow) === 'ingress' ? flow.mbps : 0), 0);
   const egress = cardFlows.reduce((total, flow) => total + (flowDirection(flow) === 'egress' ? flow.mbps : 0), 0);
+  const hasObservedTraffic = cardFlows.length > 0;
+  const hasExternalTraffic = ingress + egress > 0;
+  const hasTlsObservations = cardFlows.some(flow => flow.tls);
   const selectedNamespace = namespaceByName.get(namespace);
   const ipCount = resources ? map.sites.filter(site => site.resource?.kind === 'ip').length : 0;
   const inventoryCount = resources ? map.sites.length - ipCount : map.sites.filter(site => !site.external).length;
   const emptyNamespaces = layout === 'namespaces'
     ? map.sites.filter(site => site.namespace && namespaceByName.get(site.namespace)?.pods === 0).length : 0;
   const { unit: inventoryUnit, icon: InventoryIcon } = layouts.find(scope => scope.id === layout)!;
+  const summaryCardCount = 1 + Number(resourceUsage.cpuCount > 0) + Number(resourceUsage.memoryCount > 0) + Number(hasObservedTraffic) + Number(hasExternalTraffic) + Number(hasObservedTraffic) + Number(measuredFlows > 0) + Number(dnsSummary.count > 0) + Number(hasTlsObservations);
 
   const groupId = browsedGroup?.id;
   const nodeId = browsingNode?.id;
+  useEffect(() => {
+    if (dataSource !== 'kubernetes' || refreshInterval <= 0) return;
+    const timer = window.setInterval(() => onRegenerate(), refreshInterval);
+    return () => window.clearInterval(timer);
+  }, [dataSource, onRegenerate, refreshInterval]);
   useLayoutEffect(() => {
     if (flowsPanel.current) flowsPanel.current.scrollTop = 0;
   }, [filters, groupId, layout, metric, nodeId, selection, trafficScope, trafficFilter]);
@@ -734,7 +1000,7 @@ function TopologyViewer({ onRegenerate }: { onRegenerate: () => void }) {
     setMetric(next);
     setTrafficFilter(defaultTrafficFilter(next));
     setFlowLimit(pageSize);
-    if (dnsMode !== (next === 'dns')) {
+    if (dnsMode !== (next === 'dns') || tlsMode !== (next === 'tls')) {
       setSelection(null);
       setCameraResetTargetId(undefined);
     }
@@ -1039,15 +1305,45 @@ function TopologyViewer({ onRegenerate }: { onRegenerate: () => void }) {
       <header className="topbar">
         <div className="topbar-content">
           <div className="brand"><span className="brand-icon"><Network size={20} /></span> Cluster Topology</div>
-          <button className="dataset" type="button" onClick={regenerate} title="Generate a new mock snapshot">
-            <RefreshCw size={13} aria-hidden="true" /> Mock data
-          </button>
+          <div className="refresh-controls">
+            <button className="dataset" type="button" onClick={regenerate}
+              title={dataSource === 'mock' ? 'Generate a new mock snapshot' : connectionError ??
+                `Refresh Kubernetes inventory${capabilities?.metricsApi ? ` · metrics.k8s.io/${capabilities.metricsApiVersion}` : ' · metrics API unavailable'}${capabilities?.prometheusApi ? ` · Prometheus${capabilities.netobserv ? ' · NetObserv' : ''}` : ''}`}>
+              <RefreshCw size={13} aria-hidden="true" /> {dataSourceLabel(dataSource)}
+            </button>
+            <label className="refresh-rate">
+              <span>Refresh</span>
+              <select aria-label="Automatic data refresh" value={refreshInterval} disabled={dataSource === 'mock'} onChange={event => setRefreshInterval(Number(event.target.value))}>
+                <option value={0}>None</option>
+                <option value={15_000}>15s</option>
+                <option value={30_000}>30s</option>
+                <option value={60_000}>1m</option>
+                <option value={300_000}>5m</option>
+                <option value={900_000}>15m</option>
+              </select>
+            </label>
+            <button className="dataset settings-button" type="button" aria-label="Open data source settings" title="Configure data sources and inspect queries" onClick={() => setShowDataSourceSettings(true)}>
+              <Settings2 size={14} aria-hidden="true" /> <span>Sources</span>
+            </button>
+          </div>
         </div>
       </header>
 
+      <DataSourceSettings open={showDataSourceSettings} onClose={() => setShowDataSourceSettings(false)} dataSource={dataSource}
+        sourceSettings={sourceSettings} kubernetesAvailable={kubernetesAvailable} capabilities={capabilities}
+        onApply={onApplyDataSourceSettings} />
+
+      {connectionError && <div className="data-source-error" role="alert">{connectionError}. Showing the last available snapshot.</div>}
+
+      {loading && dataSource === 'kubernetes' && <QueryLoadingOverlay queries={queryProgress} />}
+
       <main>
         <div className="workspace">
-          <div className="summary" aria-label="Cluster and traffic summary">
+          <section className={`summary-block${summaryCardCount <= 5 ? ' summary-block-compact' : ''}`} aria-label="Cluster and traffic summary">
+          <button className="summary-toggle" type="button" aria-expanded={!summaryCollapsed} onClick={() => setSummaryCollapsed(value => !value)}>
+            <span>Metrics</span>{summaryCollapsed ? <ChevronDown size={15} /> : <ChevronUp size={15} />}
+          </button>
+          <div className={`summary${summaryCollapsed ? ' summary-collapsed' : ''}`}>
             <button className="stat inventory-reset" type="button" onClick={resetInventoryView}
               title="Reset filters and return to the full cluster view">
               <span className="stat-icon"><InventoryIcon size={19} /></span><span className="stat-content">
@@ -1055,30 +1351,44 @@ function TopologyViewer({ onRegenerate }: { onRegenerate: () => void }) {
               <strong>{`${inventoryCount} ${inventoryUnit}${inventoryCount === 1 ? '' : 's'}`}</strong>
               {resources && <small>{`${ipCount} ${ipCount === 1 ? 'IP address' : 'IP addresses'}`}</small>}
               {layout === 'namespaces' && emptyNamespaces > 0 && <small>{emptyNamespaces} empty</small>}
+              <small className="stat-placeholder" aria-hidden="true">&nbsp;</small>
               </span>
             </button>
-            <MetricCard icon={ArrowDownUp} iconClassName="traffic-icon" label="Observed traffic" value={formatRate(totalRate)}
+            {resourceUsage.cpuCount > 0 && <MetricCard icon={Cpu} iconClassName="latency-icon" label="CPU usage"
+              value={resourceUsage.cpuCount ? formatCpu(resourceUsage.cpuCores) : 'Unavailable'}
+              detail={resourceUsage.cpuCount ? `${resourceUsage.cpuCount} resources measured` : 'No CPU usage metrics available'}
+              title="Current CPU usage from metrics.k8s.io or Prometheus" onClick={() => {}} />}
+            {resourceUsage.memoryCount > 0 && <MetricCard icon={MemoryStick} iconClassName="dns-icon" label="Memory usage"
+              value={resourceUsage.memoryCount ? formatBytes(resourceUsage.memoryBytes) : 'Unavailable'}
+              detail={resourceUsage.memoryCount ? `${resourceUsage.memoryCount} resources measured` : 'No memory usage metrics available'}
+              title="Current memory usage from metrics.k8s.io or Prometheus" onClick={() => {}} />}
+            {hasObservedTraffic && <MetricCard icon={ArrowDownUp} iconClassName="traffic-icon" label="Observed traffic" value={formatRate(totalRate)}
               detail={`${cardFlows.length} directed flows`} active={metric === 'traffic'} title="Show all traffic"
-              onClick={() => selectMetricFromSummary('traffic', 'all')} />
-            <MetricCard icon={Network} iconClassName="boundary-icon" label="External traffic" value={formatRate(ingress + egress)}
+              onClick={() => selectMetricFromSummary('traffic', 'all')} />}
+            {hasExternalTraffic && <MetricCard icon={Network} iconClassName="boundary-icon" label="External traffic" value={formatRate(ingress + egress)}
               detail={<><span>In {formatRate(ingress)}</span> · <span>Out {formatRate(egress)}</span></>} title="Show ingress and egress flows"
-              onClick={() => selectMetricFromSummary('traffic', 'external')} />
-            <MetricCard icon={TriangleAlert} iconClassName="drop-icon" label="Packet drops" value={<>{totalDrops} <span className="stat-unit">packets/s</span></>}
+              onClick={() => selectMetricFromSummary('traffic', 'external')} />}
+            {hasObservedTraffic && <MetricCard icon={TriangleAlert} iconClassName="drop-icon" label="Packet drops" value={formatPacketsPerSecond(totalDrops)}
               detail={`${affected} affected ${affected === 1 ? 'flow' : 'flows'}`} active={metric === 'drops'} title="Show packet drops"
-              onClick={() => selectMetricFromSummary('drops')} />
-            <MetricCard icon={Gauge} iconClassName="latency-icon" label="TCP latency"
-              value={averageFlowRtt === null ? 'Unavailable' : `${averageFlowRtt.toLocaleString(undefined, { maximumFractionDigits: 1 })} ms`}
+              onClick={() => selectMetricFromSummary('drops')} />}
+            {measuredFlows > 0 && <MetricCard icon={Gauge} iconClassName="latency-icon" label="TCP latency"
+              value={averageFlowRtt === null ? 'Unavailable' : formatMilliseconds(averageFlowRtt)}
               detail={measuredFlows ? `Avg. flow p95 · ${measuredFlows} ${measuredFlows === 1 ? 'flow' : 'flows'}` : 'No RTT measurements'}
               active={metric === 'latency'} title="Show TCP latency. Average of measured per-flow p95 RTT values."
-              onClick={() => selectMetricFromSummary('latency')} />
-            <MetricCard icon={Search} iconClassName="dns-icon" label="DNS p95 latency"
-              value={dnsSummary.p95Ms === null ? 'Unavailable' : `${dnsSummary.p95Ms} ms`}
+              onClick={() => selectMetricFromSummary('latency')} />}
+            {dnsSummary.count > 0 && <MetricCard icon={Search} iconClassName="dns-icon" label="DNS p95 latency"
+              value={dnsSummary.p95Ms === null ? 'Unavailable' : formatMilliseconds(dnsSummary.p95Ms)}
               detail={dnsSummary.count ? dnsResponseSummary(dnsSummary) : 'No DNS flows'} active={dnsMode}
-              title="Show DNS flows" onClick={() => selectMetricFromSummary('dns')} />
+              title="Show DNS flows" onClick={() => selectMetricFromSummary('dns')} />}
+            {hasTlsObservations && <MetricCard icon={ShieldCheck} iconClassName="tls-icon" label="Secured traffic"
+              value={securedTrafficPercent === null ? 'Unavailable' : `${securedTrafficPercent.toLocaleString('en-US', { maximumFractionDigits: 1 })}%`}
+              detail={tlsSummary.versions.length > 0 ? tlsSummary.versions.join(' · ') : 'TLS observed'}
+              active={tlsMode} title="Show traffic with TLS observations" onClick={() => selectMetricFromSummary('tls')} />}
           </div>
+          </section>
           <TopologySearch key={searchRevision} snapshot={snapshot} filters={filters} onPick={pickFilter}
             onRemove={option => applyFilters(filters.filter(filter => filter !== option))} onClear={() => applyFilters([])}
-            trafficScope={trafficScope} onTrafficScope={selectTrafficScope} />
+            trafficScope={trafficScope} onTrafficScope={selectTrafficScope} hasTraffic={hasNetworkMetrics} compact={summaryCardCount <= 5} />
 
           <section className="topology-panel" aria-label="Network topology">
             <div className="topology-toolbar">
@@ -1091,6 +1401,7 @@ function TopologyViewer({ onRegenerate }: { onRegenerate: () => void }) {
                 ))}
               </div>
               <div className="topology-toolbar-options">
+              <div className="topology-toolbar-selects">
               {(resources || layout === 'owners' || layout === 'nodes') && (
                 <label className="site-grouping">Group by
                   <select value={grouping} onChange={event => {
@@ -1144,6 +1455,7 @@ function TopologyViewer({ onRegenerate }: { onRegenerate: () => void }) {
                   {childPageSizes.map(size => <option key={size} value={size}>{size}</option>)}
                 </select>
               </label>}
+              </div>
               <button className="icon-button preview-toggle" type="button" aria-label={showChildPreviews ? 'Hide child previews' : 'Show child previews'}
                 aria-pressed={showChildPreviews} title={showChildPreviews ? 'Hide child previews' : 'Show child previews'}
                 onClick={() => setShowChildPreviews(value => !value)}>
@@ -1197,6 +1509,9 @@ function TopologyViewer({ onRegenerate }: { onRegenerate: () => void }) {
                   setCameraResetTargetId(cameraTargetId);
                   setViewRevision(value => value + 1);
                 }}><Crosshair size={18} /></button>
+                <button type="button" title={cameraMode === 'first-person' ? 'Switch to overview camera' : 'Switch to first-person camera'} aria-label={cameraMode === 'first-person' ? 'Switch to overview camera' : 'Switch to first-person camera'} onClick={() => setCameraMode(value => value === 'overview' ? 'first-person' : 'overview')}>
+                  <PersonStanding size={18} />
+                </button>
               </div>
               <div className="scene-hint"><CircleHelp size={14} />
                 {cameraMode === 'first-person' ? 'Click to capture mouse · Arrow keys / ZQSD to walk · Ctrl + Arrow keys / ZQSD to look · V to exit'
@@ -1228,7 +1543,7 @@ function TopologyViewer({ onRegenerate }: { onRegenerate: () => void }) {
             </div>
           </section>
 
-          <aside className="flows-panel" ref={flowsPanel} aria-labelledby="traffic-title">
+          {(hasNetworkMetrics || hasSidePanelContent) && <aside className="flows-panel" ref={flowsPanel} aria-labelledby="traffic-title">
             {activeFloorPage && browsingNode && selection?.type !== 'owner' && selection?.type !== 'pod' && selection?.type !== 'namespace' && (
               <>
                 {activeNodeBrowserMode === 'namespaces' ? <NodeFloorBrowser key={browsingNode.id} node={browsingNode} page={browserPage} pageSize={nodeNamespacePageSize}
@@ -1275,14 +1590,14 @@ function TopologyViewer({ onRegenerate }: { onRegenerate: () => void }) {
                 onBack={browseGroup} onFilter={() => filterToGroup(browsedGroup)} onClose={() => setBrowsedGroupId(undefined)} />
             )}
             {selectedPod && (
-              <PodDetails pod={selectedPod} close={clearPod} direction={podDirection} onFilter={addFilter} onDirection={next => {
+              <PodDetails pod={selectedPod} close={clearPod} direction={podDirection} showDirection={hasNetworkMetrics} onFilter={addFilter} onDirection={next => {
                 setPodDirection(next);
                 setFlowLimit(pageSize);
               }} />
             )}
             {showTrafficTable && <>
             <div className="flows-header">
-              <div className="section-heading"><h2 id="traffic-title">{dnsMode ? 'DNS flows' : selectedPod ? 'Pod traffic' : 'Traffic flows'}{flowQuery.trim() && ' (filtered)'}</h2><span className="flow-count">{ranked.length}</span></div>
+              <div className="section-heading"><h2 id="traffic-title">{dnsMode ? 'DNS flows' : tlsMode ? 'TLS flows' : selectedPod ? 'Pod traffic' : 'Traffic flows'}{flowQuery.trim() && ' (filtered)'}</h2><span className="flow-count">{ranked.length}</span></div>
               <div className="metric-controls" role="group" aria-label="Flow metric" ref={flowMetricControls}>
                 {metrics.map(({ id, name, icon: Icon }) => (
                   <button type="button" key={id} aria-pressed={metric === id} onClick={() => selectMetric(id)}><Icon size={14} /> {name}</button>
@@ -1297,11 +1612,12 @@ function TopologyViewer({ onRegenerate }: { onRegenerate: () => void }) {
                     {metric === 'drops' && <><option value="top-drops-100">Top 100</option><option value="bottom-drops-100">Bottom 100</option></>}
                     {metric === 'latency' && <><option value="top-latency-100">Top 100</option><option value="bottom-latency-100">Bottom 100</option></>}
                     {metric === 'dns' && <><option value="top-dns-100">Top 100</option><option value="dns-without-errors">Without errors</option><option value="dns-with-errors">With errors</option></>}
+                    {metric === 'tls' && <option value="top-tls-100">Top 100</option>}
                   </select>
                 </div>
                 <ListControls query={flowQuery} onQueryChange={query => { setFlowQuery(query); setFlowLimit(pageSize); }}
                   sort={flowSort} onSortChange={sort => { setFlowSort(sort); setFlowLimit(pageSize); }}
-                  sortOptions={[{ id: 'count-desc', name: `${metric === 'traffic' ? 'Traffic' : metric === 'drops' ? 'Drops' : metric === 'latency' ? 'Latency' : 'DNS latency'} high–low` }, { id: 'count-asc', name: `${metric === 'traffic' ? 'Traffic' : metric === 'drops' ? 'Drops' : metric === 'latency' ? 'Latency' : 'DNS latency'} low–high` }, { id: 'name', name: 'Endpoints A–Z' }, { id: 'name-desc', name: 'Endpoints Z–A' }]}
+                  sortOptions={[{ id: 'count-desc', name: `${metric === 'traffic' ? 'Traffic' : metric === 'drops' ? 'Drops' : metric === 'latency' ? 'Latency' : metric === 'dns' ? 'DNS latency' : 'TLS'} high–low` }, { id: 'count-asc', name: `${metric === 'traffic' ? 'Traffic' : metric === 'drops' ? 'Drops' : metric === 'latency' ? 'Latency' : metric === 'dns' ? 'DNS latency' : 'TLS'} low–high` }, { id: 'name', name: 'Endpoints A–Z' }, { id: 'name-desc', name: 'Endpoints Z–A' }]}
                   placeholder="Search flows" label="Search traffic flows" />
               </div>
             </div>
@@ -1367,7 +1683,7 @@ function TopologyViewer({ onRegenerate }: { onRegenerate: () => void }) {
               </button>
             )}
             </>}
-          </aside>
+          </aside>}
         </div>
 
       </main>

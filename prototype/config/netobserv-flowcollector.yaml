@@ -1,0 +1,40 @@
+apiVersion: flows.netobserv.io/v1beta2
+kind: FlowCollector
+metadata:
+  name: cluster
+spec:
+  namespace: netobserv
+  deploymentModel: Service
+  agent:
+    type: eBPF
+    ebpf:
+      # 0 or 1 means every packet is sampled.
+      sampling: 1
+      privileged: true
+      features:
+        - PacketDrop
+        - DNSTracking
+        - FlowRTT
+        - TLSTracking
+  processor:
+    consumerReplicas: 1
+    metrics:
+      # Keep the built-in NetObserv metrics and add the detailed workload
+      # metrics consumed by the topology viewer.
+      additionalIncludeList:
+        - workload_ingress_bytes_total
+        - workload_egress_bytes_total
+        - workload_drop_packets_total
+        - workload_rtt_seconds
+        - workload_dns_latency_seconds
+        - workload_dns_flows_total
+  prometheus:
+    querier:
+      enable: true
+  loki:
+    enable: true
+    mode: Monolithic
+    monolithic:
+      # NetObserv installs a small ephemeral Loki instance for demos.
+      installDemoLoki: true
+      tenantID: network

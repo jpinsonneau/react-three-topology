@@ -1,0 +1,18 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "kubernetes-topology.fullname" . }}
+  labels:
+    {{- include "kubernetes-topology.labels" . | nindent 4 }}
+  {{- if and .Values.servingCertificate.enabled .Values.servingCertificate.annotation }}
+  annotations:
+    {{ .Values.servingCertificate.annotation }}: {{ include "kubernetes-topology.servingSecretName" . | quote }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "kubernetes-topology.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: https
+      port: {{ .Values.service.port }}
+      targetPort: https

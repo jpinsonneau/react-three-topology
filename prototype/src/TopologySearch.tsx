@@ -4,9 +4,9 @@ import { filterKey, filterKindNames, filterLabel, searchOptions } from './filter
 import type { FilterOption } from './filters';
 import type { Topology, TrafficScope } from './topology';
 
-export function TopologySearch({ snapshot, filters, onPick, onRemove, onClear, trafficScope, onTrafficScope }: {
+export function TopologySearch({ snapshot, filters, onPick, onRemove, onClear, trafficScope, onTrafficScope, hasTraffic = true, compact = false }: {
   snapshot: Topology; filters: FilterOption[]; onPick: (option: FilterOption) => void;
-  onRemove: (option: FilterOption) => void; onClear: () => void; trafficScope: TrafficScope; onTrafficScope: (scope: TrafficScope) => void;
+  onRemove: (option: FilterOption) => void; onClear: () => void; trafficScope: TrafficScope; onTrafficScope: (scope: TrafficScope) => void; hasTraffic?: boolean; compact?: boolean;
 }) {
   const inputId = useId();
   const listId = useId();
@@ -42,12 +42,12 @@ export function TopologySearch({ snapshot, filters, onPick, onRemove, onClear, t
   }
 
   return (
-    <section className="topology-search global-filter-card" aria-labelledby={`${inputId}-title`}
+    <section className={`topology-search global-filter-card${compact ? ' global-filter-card-compact' : ''}`} aria-labelledby={`${inputId}-title`}
       title="Global filters affect the topology, traffic, and inventory view">
       <div className="global-filter-heading">
         <span className="global-filter-icon"><SlidersHorizontal size={17} aria-hidden="true" /></span>
         <span className="global-filter-copy"><strong id={`${inputId}-title`}>Global filters</strong></span>
-        <label className="global-scope-control" htmlFor={`${inputId}-traffic-scope`}>Traffic scope
+        {hasTraffic && <label className="global-scope-control" htmlFor={`${inputId}-traffic-scope`}>Traffic scope
           <select id={`${inputId}-traffic-scope`} value={trafficScope} onChange={event => onTrafficScope(event.target.value as TrafficScope)}>
             <option value="all">All traffic</option>
             <option value="internal">Internal only</option>
@@ -55,13 +55,13 @@ export function TopologySearch({ snapshot, filters, onPick, onRemove, onClear, t
             <option value="ingress">Cluster ingress</option>
             <option value="egress">Cluster egress</option>
           </select>
-        </label>
+        </label>}
       </div>
       <div className="search-field">
         <Search size={16} aria-hidden="true" />
         <input id={inputId} type="text" role="combobox" autoComplete="off" aria-autocomplete="list"
           aria-expanded={expanded} aria-controls={expanded ? listId : undefined} aria-activedescendant={activeId}
-          placeholder="Search names or IP addresses" value={query} onFocus={() => setOpen(true)} onBlur={() => setOpen(false)}
+          placeholder="Search resources, protocols, ports, DNS, TLS…" value={query} onFocus={() => setOpen(true)} onBlur={() => setOpen(false)}
           onChange={event => {
             setQuery(event.target.value);
             setActive(0);
@@ -91,15 +91,22 @@ export function TopologySearch({ snapshot, filters, onPick, onRemove, onClear, t
           </ul>
         )}
       </div>
-      {filters.length > 0 && (
+      {filters.length > 0 ? (
         <div className="topology-filters" role="group" aria-label="Active filters">
-          {filters.map(filter => (
-            <button className="filter-chip" type="button" key={filterKey(filter)}
-              aria-label={`Remove ${filterLabel(filter)} filter for ${filter.name}`} onClick={() => onRemove(filter)}>
-              <small>{filterLabel(filter)}</small> <span>{filter.name}</span><X size={13} aria-hidden="true" />
-            </button>
-          ))}
-          <button className="clear-filters" type="button" onClick={onClear}>Clear filters</button>
+          <div className="topology-filters-heading"><span>Active filters</span><button className="clear-filters" type="button" onClick={onClear}>Clear all</button></div>
+          <div className="filter-chip-list">
+            {filters.map(filter => (
+              <button className="filter-chip" type="button" key={filterKey(filter)}
+                aria-label={`Remove ${filterLabel(filter)} filter for ${filter.name}`} onClick={() => onRemove(filter)}>
+                <small>{filterLabel(filter)}</small> <span>{filter.name}</span><X size={13} aria-hidden="true" />
+              </button>
+            ))}
+          </div>
+        </div>
+      ) : (
+        <div className="global-filter-help">
+          <p>Search and select nodes, namespaces, workload owners, pods, resources, or IP addresses.</p>
+          <div className="global-filter-examples" aria-hidden="true"><span>Node</span><span>Namespace</span><span>Owner</span><span>Pod</span><span>IP</span></div>
         </div>
       )}
     </section>

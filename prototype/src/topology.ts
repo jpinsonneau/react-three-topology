@@ -1,18 +1,19 @@
 import { namespacePalette } from './colors';
 
 export type Layout = 'nodes' | 'namespaces' | 'owners' | 'resources';
-export type Metric = 'traffic' | 'drops' | 'latency' | 'dns';
+export type Metric = 'traffic' | 'drops' | 'latency' | 'dns' | 'tls';
 type FlowDirection = 'internal' | 'ingress' | 'egress';
 export type TrafficScope = 'all' | 'external' | 'top-100' | 'bottom-100' | 'top-drops-100' | 'bottom-drops-100' |
   'top-latency-100' | 'bottom-latency-100' | FlowDirection;
 export type TrafficFilter = 'all' | 'top-100' | 'bottom-100' | 'top-drops-100' | 'bottom-drops-100' |
-  'top-latency-100' | 'bottom-latency-100' | 'top-dns-100' | 'dns-without-errors' | 'dns-with-errors';
+  'top-latency-100' | 'bottom-latency-100' | 'top-dns-100' | 'dns-without-errors' | 'dns-with-errors' | 'top-tls-100';
 
-export type ClusterNode = { id: string; name: string; zone: string; region?: string };
-export type WorkloadKind = 'Deployment' | 'DaemonSet' | 'ReplicaSet' | 'StatefulSet' | 'CronJob';
+export type ResourceUsage = { cpuCores?: number; memoryBytes?: number };
+export type ClusterNode = { id: string; name: string; zone: string; region?: string } & ResourceUsage;
+export type WorkloadKind = 'Deployment' | 'DaemonSet' | 'ReplicaSet' | 'StatefulSet' | 'CronJob' | 'Job';
 export type WorkloadOwner = { id: string; name: string; namespace: string; kind: WorkloadKind };
 export type Placement = { id: string; ownerId: string; nodeId: string; pods: number };
-export type Pod = { id: string; name: string; ip: string; namespace: string; node: string; ownerId?: string; placementId?: string };
+export type Pod = { id: string; name: string; ip: string; namespace: string; node: string; ownerId?: string; placementId?: string } & ResourceUsage;
 export type ExternalPeer = { id: string; name: string; category: string; ip: string };
 export type FlowSide = 'source' | 'destination';
 export type ResourceEndpoint = { id: string; name: string } & (
@@ -22,6 +23,27 @@ export type DnsObservation = {
   responseCode: string;
   latencyMs: number | null;
   name?: string;
+  queryType?: string;
+};
+export type LokiFlowDetails = {
+  protocol?: string;
+  sourcePort?: number;
+  destinationPort?: number;
+  bytes?: number;
+  packets?: number;
+  interfaces: string[];
+  networkNames: string[];
+  flags: string[];
+  dropCause?: string;
+  dropState?: string;
+  dscp?: number;
+  rttMs?: number;
+};
+export type TlsDetails = {
+  versions: string[];
+  flags: string[];
+  groups: string[];
+  packetTypes: string[];
 };
 export type TrafficFlow = {
   id: string;
@@ -36,6 +58,8 @@ export type TrafficFlow = {
   rttMs: number | null;
   rttSamples: number;
   dns?: DnsObservation;
+  tls?: TlsDetails;
+  loki?: LokiFlowDetails;
   cause?: string;
 };
 
@@ -46,6 +70,7 @@ type InventoryInput = {
   placements: Placement[];
   externals: ExternalPeer[];
   standalonePods?: Pod[];
+  pods?: Pod[];
 };
 
 function groupBy<T>(items: T[], key: (item: T) => string) {
@@ -59,11 +84,16 @@ function groupBy<T>(items: T[], key: (item: T) => string) {
   return groups;
 }
 
-export function createInventory({ nodes, namespaceNames, owners, placements, externals, standalonePods = [] }: InventoryInput) {
+export function createInventory({ nodes, namespaceNames, owners, placements, externals, standalonePods = [], pods: suppliedPods }: InventoryInput) {
   const ownerById = new Map(owners.map(owner => [owner.id, owner]));
   const nodeById = new Map(nodes.map(node => [node.id, node]));
-  const placementsByOwner = groupBy(placements, placement => placement.ownerId);
-  const placedPods = placements.flatMap(placement => {
+  // API snapshots can briefly contain pods whose owner or node disappeared
+  // during the read (for example while a node is being replaced). Keep those
+  // stale placements out of every derived index instead of dereferencing an
+  // absent owner/node and breaking the whole live snapshot.
+  const validPlacements = placements.filter(placement => ownerById.has(placement.ownerId) && nodeById.has(placement.nodeId));
+  const placementsByOwner = groupBy(validPlacements, placement => placement.ownerId);
+  const placedPods = suppliedPods ?? validPlacements.flatMap(placement => {
     const owner = ownerById.get(placement.ownerId)!;
     const node = nodeById.get(placement.nodeId)!.name;
     return Array.from({ length: placement.pods }, (_, index) => ({
@@ -96,12 +126,12 @@ export function createInventory({ nodes, namespaceNames, owners, placements, ext
     pods: podGroups.get(name)?.length ?? 0,
   }));
   const namespaceByName = new Map(namespaces.map(namespace => [namespace.name, namespace]));
-  const endpoints = new Map(placements.map(placement => {
+  const endpoints = new Map(validPlacements.map(placement => {
     const owner = ownerById.get(placement.ownerId)!;
     return [placement.id, { kind: 'workload' as const, ...placement, name: owner.name, namespace: owner.namespace, node: nodeById.get(placement.nodeId)! }];
   }));
   const externalById = new Map(externals.map(external => [external.id, { kind: 'external' as const, ...external }]));
-  const nodeFloors = new Map([...groupBy(placements, placement => placement.nodeId)].map(([nodeId, values]) => [
+  const nodeFloors = new Map([...groupBy(validPlacements, placement => placement.nodeId)].map(([nodeId, values]) => [
     nodeId, [...groupBy(values, placement => ownerById.get(placement.ownerId)!.namespace)].map(([namespace, entries]) => ({
       namespace, entries, pods: entries.reduce((total, entry) => total + entry.pods, 0),
     })).sort((a, b) => b.pods - a.pods || a.namespace.localeCompare(b.namespace)),
@@ -151,6 +181,7 @@ export type Topology = ReturnType<typeof createInventory> & { flows: TrafficFlow
 
 export function dnsSeverity(dns?: DnsObservation) {
   if (!dns) return 0;
+  if (dns.responseCode === 'UNKNOWN') return 0;
   if (dns.responseCode === 'NOERROR') return 1;
   return dns.responseCode === 'NXDOMAIN' ? 2 : 3;
 }
@@ -177,12 +208,19 @@ export function summarizeDns(flows: TrafficFlow[]) {
   return { count, errors, nxDomain, p95Ms };
 }
 
-type Signals = Pick<TrafficFlow, 'drops' | 'mbps' | 'rttMs' | 'dns'>;
+export function summarizeTls(flows: TrafficFlow[]) {
+  const tlsFlows = flows.filter(flow => flow.tls);
+  const values = (field: keyof TlsDetails) => [...new Set(tlsFlows.flatMap(flow => flow.tls?.[field] ?? []))];
+  return { count: tlsFlows.length, versions: values('versions'), flags: values('flags'), groups: values('groups'), packetTypes: values('packetTypes') };
+}
+
+type Signals = Pick<TrafficFlow, 'drops' | 'mbps' | 'rttMs' | 'dns' | 'tls'>;
 export function compareFlows(metric: Metric) {
   return (a: Signals, b: Signals) => {
     if (metric === 'drops') return b.drops - a.drops || b.mbps - a.mbps;
     if (metric === 'latency') return (b.rttMs ?? -1) - (a.rttMs ?? -1);
     if (metric === 'dns') return compareDns(a.dns, b.dns) || b.mbps - a.mbps;
+    if (metric === 'tls') return Number(Boolean(b.tls)) - Number(Boolean(a.tls)) || b.mbps - a.mbps;
     return b.mbps - a.mbps;
   };
 }
@@ -192,4 +230,42 @@ export function formatRate(mbps: number) {
   const amount = mbps >= 1000 ? mbps / 1000 : mbps;
   const precision = mbps >= 1000 ? 2 : 1;
   return `${amount.toLocaleString('en-US', { maximumFractionDigits: precision })} ${mbps >= 1000 ? 'Gb/s' : 'Mb/s'}`;
+}
+
+/** Formats counters for compact cards and labels without exposing float noise. */
+export function formatCompactNumber(value: number, maximumFractionDigits = 1) {
+  if (!Number.isFinite(value)) return 'Unavailable';
+  const absolute = Math.abs(value);
+  const units = [
+    { threshold: 1e9, suffix: 'B' },
+    { threshold: 1e6, suffix: 'M' },
+    { threshold: 1e3, suffix: 'k' },
+  ];
+  const unit = units.find(candidate => absolute >= candidate.threshold);
+  const amount = unit ? value / unit.threshold : value;
+  const precision = unit || absolute >= 10 ? maximumFractionDigits : Math.min(2, maximumFractionDigits + 1);
+  return `${amount.toLocaleString('en-US', { maximumFractionDigits: precision })}${unit?.suffix ?? ''}`;
+}
+
+export function formatPacketsPerSecond(value: number) {
+  return `${formatCompactNumber(value)} pkt/s`;
+}
+
+export function formatMilliseconds(value: number) {
+  return `${formatCompactNumber(value)} ms`;
+}
+
+export function formatCpu(cores?: number) {
+  if (cores == null || !Number.isFinite(cores)) return 'Unavailable';
+  if (cores < 1) return `${Math.round(cores * 1000)} mCPU`;
+  return `${cores.toLocaleString('en-US', { maximumFractionDigits: 2 })} CPU`;
+}
+
+export function formatBytes(bytes?: number) {
+  if (bytes == null || !Number.isFinite(bytes)) return 'Unavailable';
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let value = Math.max(0, bytes);
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit += 1; }
+  return `${value.toLocaleString('en-US', { maximumFractionDigits: unit === 0 ? 0 : 1 })} ${units[unit]}`;
 }

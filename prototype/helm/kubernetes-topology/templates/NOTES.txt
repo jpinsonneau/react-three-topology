@@ -1,0 +1,12 @@
+The Kubernetes topology viewer has been deployed.
+
+{{- if .Values.route.enabled }}
+Get the Route with:
+  oc get route {{ include "kubernetes-topology.fullname" . }} -n {{ .Release.Namespace }}
+{{- else }}
+Expose the service with an Ingress or port-forward:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "kubernetes-topology.fullname" . }} 8443:8443
+{{- end }}
+
+Override prometheus.url and prometheus.caFile when the target cluster does not
+provide the default OpenShift Thanos endpoint.

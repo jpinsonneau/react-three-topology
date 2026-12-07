@@ -5,6 +5,12 @@ function makeFlow(index: number, source: Pod | ExternalPeer, destination: Pod | 
   mbps: number, drops: number, rttMs: number | null, cause?: string, dns?: DnsObservation): TrafficFlow {
   return {
     id: `f${index + 1}`, mbps, drops, rttMs, cause, dns,
+    tls: index % 3 === 0 ? {
+      versions: [index % 5 === 0 ? 'TLS1.2' : 'TLS1.3'],
+      flags: [index % 4 === 0 ? 'Handshake' : 'ACK'],
+      groups: [index % 2 === 0 ? 'X25519' : 'P-256'],
+      packetTypes: [index % 4 === 0 ? 'ClientHello' : 'AppData'],
+    } : undefined,
     source: 'placementId' in source && source.placementId ? source.placementId : source.id,
     destination: 'placementId' in destination && destination.placementId ? destination.placementId : destination.id,
     sourcePodId: 'placementId' in source && source.placementId ? source.id : undefined,

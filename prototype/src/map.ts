@@ -1,5 +1,5 @@
 import { compareDns, compareFlows, formatRate } from './topology';
-import type { DnsObservation, Layout, Metric, Pod, ResourceEndpoint, Topology, TrafficFlow, WorkloadKind } from './topology';
+import type { DnsObservation, Layout, LokiFlowDetails, Metric, Pod, ResourceEndpoint, Topology, TrafficFlow, TlsDetails, WorkloadKind } from './topology';
 import type { FilteredInventory } from './filters';
 import { layoutPods, ownerPodsPerPage, podLayoutOffset } from './pod-layout';
 import { categoricalColor, nodePalette, ownerPalette } from './colors';
@@ -40,7 +40,7 @@ export function namespaceDirections(site: Site): NamespaceDirection[] {
 export type Route<T = Point> = {
   id: string; source: T; destination: T; flows: TrafficFlow[];
   direction: ReturnType<Topology['flowDirection']>; mbps: number; drops: number; rttMs: number | null;
-  dns?: DnsObservation;
+  dns?: DnsObservation; tls?: TlsDetails; loki?: LokiFlowDetails;
 };
 export type FloorPage = { nodeId: string; index: number };
 export const floorsPerPage = 9;
@@ -341,6 +341,22 @@ function ownerSites(snapshot: Topology, namespace: string, flows: TrafficFlow[],
 
 function aggregateRoutes<T extends { id: string }>(snapshot: Topology, flows: TrafficFlow[],
   getEndpoint: (flow: TrafficFlow, side: 'source' | 'destination') => T) {
+  const mergeTls = (a: TlsDetails | undefined, b: TlsDetails | undefined): TlsDetails | undefined => {
+    if (!a) return b;
+    if (!b) return a;
+    const unique = (values: string[]) => [...new Set(values)];
+    return { versions: unique([...a.versions, ...b.versions]), flags: unique([...a.flags, ...b.flags]),
+      groups: unique([...a.groups, ...b.groups]), packetTypes: unique([...a.packetTypes, ...b.packetTypes]) };
+  };
+  const mergeLoki = (a: LokiFlowDetails | undefined, b: LokiFlowDetails | undefined): LokiFlowDetails | undefined => {
+    if (!a) return b;
+    if (!b) return a;
+    const unique = (values: string[]) => [...new Set(values)];
+    return { protocol: b.protocol ?? a.protocol, sourcePort: b.sourcePort ?? a.sourcePort, destinationPort: b.destinationPort ?? a.destinationPort,
+      bytes: b.bytes ?? a.bytes, packets: b.packets ?? a.packets, interfaces: unique([...a.interfaces, ...b.interfaces]),
+      networkNames: unique([...a.networkNames, ...b.networkNames]), flags: unique([...a.flags, ...b.flags]),
+      dropCause: b.dropCause ?? a.dropCause, dropState: b.dropState ?? a.dropState, dscp: b.dscp ?? a.dscp, rttMs: b.rttMs ?? a.rttMs };
+  };
   const routes = new Map<string, Route<T>>();
   for (const flow of flows) {
     const source = getEndpoint(flow, 'source');
@@ -356,6 +372,8 @@ function aggregateRoutes<T extends { id: string }>(snapshot: Topology, flows: Tr
     route.drops += flow.drops;
     if (flow.rttMs !== null) route.rttMs = Math.max(route.rttMs ?? 0, flow.rttMs);
     if (flow.dns && compareDns(flow.dns, route.dns) < 0) route.dns = flow.dns;
+    route.tls = mergeTls(route.tls, flow.tls);
+    route.loki = mergeLoki(route.loki, flow.loki);
   }
   return [...routes.values()];
 }
@@ -504,8 +522,9 @@ export function buildMap(snapshot: Topology, layout: Layout, namespace: string, 
       const pod = podId ? podById.get(podId) : undefined;
       if (pod) focusedPods.push(pod);
       const peerId = focusedFlow[role];
+      const peer = endpoint(peerId);
       const id = layout === 'resources' ? flowResource(focusedFlow, role).id :
-        pod?.id ?? (endpoint(peerId).kind === 'external' ? peerId : undefined);
+        pod?.id ?? (peer?.kind === 'external' ? peerId : undefined);
       if (id) highlights.set(id, highlights.get(id) === 'source' ? 'both' : role);
     }
   }
@@ -628,7 +647,7 @@ export function buildMap(snapshot: Topology, layout: Layout, namespace: string, 
     }
   }
 
-  function anchor(id: string, podId?: string): Point {
+  function anchor(id: string, podId?: string): Point | undefined {
     // Prefer the concrete pod whenever it is part of the currently rendered
     // map. If that pod is not displayed (page, scope, or LOD), points.get is
     // absent and the normal owner/namespace/node fallback below is used.
@@ -637,8 +656,9 @@ export function buildMap(snapshot: Topology, layout: Layout, namespace: string, 
       if (pod) return pod;
     }
     const peer = endpoint(id);
-    if (peer.kind === 'external') return points.get(id)!;
-    if (layout === 'owners') return points.get(peer.ownerId)!;
+    if (!peer) return points.get(id);
+    if (peer.kind === 'external') return points.get(id);
+    if (layout === 'owners') return points.get(peer.ownerId);
     const nodePoint = points.get(peer.nodeId);
     const namespacePoint = layout === 'nodes'
       ? points.get(`${peer.nodeId}/${peer.namespace}`)
@@ -650,14 +670,22 @@ export function buildMap(snapshot: Topology, layout: Layout, namespace: string, 
       if (ownerPoint) return ownerPoint;
       if (namespacePoint) return namespacePoint;
     }
-    return namespacePoint ?? nodePoint ?? ownerPoint ?? points.get(peer.namespace) ?? points.get(peer.nodeId)!;
+    return namespacePoint ?? nodePoint ?? ownerPoint ?? points.get(peer.namespace) ?? points.get(peer.nodeId);
   }
 
-  const routes = aggregateRoutes(snapshot, flows, (flow, side) => anchor(flow[side], flow[`${side}PodId`]));
+  // A live inventory refresh can briefly leave a flow pointing at a resource
+  // whose node/namespace site has already disappeared from the current map.
+  // Do not let that transient state dereference an undefined point and blank
+  // the entire topology; simply omit that route until the next refresh.
+  const routableFlows = flows.filter(flow => Boolean(anchor(flow.source, flow.sourcePodId) &&
+    anchor(flow.destination, flow.destinationPodId)));
+  const routes = aggregateRoutes(snapshot, routableFlows, (flow, side) => anchor(flow[side], flow[`${side}PodId`])!);
   const width = Math.max(13, (ownerLayout?.width ?? 0) + 2,
     ...sites.map(site => Math.abs(site.x) * 2 + siteWidth(site, 9)));
-  const focusedRoute = focusedFlow && focusedRouteFor(snapshot, focusedFlow, anchor(focusedFlow.source, focusedFlow.sourcePodId),
-    anchor(focusedFlow.destination, focusedFlow.destinationPodId));
+  const focusedSource = focusedFlow && anchor(focusedFlow.source, focusedFlow.sourcePodId);
+  const focusedDestination = focusedFlow && anchor(focusedFlow.destination, focusedFlow.destinationPodId);
+  const focusedRoute = focusedFlow && focusedSource && focusedDestination
+    ? focusedRouteFor(snapshot, focusedFlow, focusedSource, focusedDestination) : undefined;
   return { sites, routes, totalRoutes: routes.length, focusedRoute, highlights, width, ...siteDepth(sites, 7, siteGroups),
     boundaryZ: outside.length ? boundaryZ : null, siteGroups };
 }

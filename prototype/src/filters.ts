@@ -1,7 +1,11 @@
 import type { ClusterNode, FlowSide, Pod, Topology, TrafficFlow, WorkloadOwner } from './topology';
 
 const endpointLabels = { node: 'Node', region: 'Region', zone: 'Zone', namespace: 'Namespace', owner: 'Owner', 'owner-kind': 'Owner kind', pod: 'Pod', ip: 'IP address' };
-const flowLabels = { direction: 'Direction', 'dns-response': 'DNS response' };
+const flowLabels = {
+  direction: 'Direction', 'dns-response': 'DNS response', protocol: 'Protocol', port: 'Port',
+  'dns-name': 'DNS name', 'dns-error': 'DNS error', drops: 'Packet drops', 'drop-cause': 'Drop cause',
+  'tls-version': 'TLS version', 'tls-message': 'TLS message', interface: 'Network interface',
+};
 type EndpointFilterKind = keyof typeof endpointLabels;
 type FlowFilterKind = keyof typeof flowLabels;
 type FilterKind = EndpointFilterKind | FlowFilterKind;
@@ -35,6 +39,11 @@ export function filterLabel(filter: FilterOption) {
 
 function isFlowFilter(filter: FilterOption): filter is FlowFilter {
   return Object.hasOwn(flowLabels, filter.kind);
+}
+
+function isDnsError(flow: TrafficFlow) {
+  const response = flow.dns?.responseCode?.toUpperCase();
+  return Boolean(flow.dns && response && !['NOERROR', 'OK', 'UNKNOWN'].includes(response));
 }
 
 export function isInventoryFilter(filter: FilterOption): filter is InventoryFilter {
@@ -84,6 +93,33 @@ export function searchOptions(snapshot: Topology): FilterOption[] {
     }
   }
   for (const [ip, detail] of addresses) options.push({ kind: 'ip', id: ip, name: ip, detail });
+
+  // Flow facets are first-class global filters too. Keep one option per
+  // value, with a count in the detail text, so the autocomplete stays useful
+  // even on clusters with thousands of flows.
+  const facets = new Map<string, { kind: FlowFilterKind; id: string; name: string; count: number }>();
+  const addFacet = (kind: FlowFilterKind, id: string | undefined, name = id) => {
+    if (!id || !name) return;
+    const key = `${kind}:${id}`;
+    const current = facets.get(key);
+    if (current) current.count += 1;
+    else facets.set(key, { kind, id, name, count: 1 });
+  };
+  for (const flow of snapshot.flows) {
+    addFacet('protocol', flow.loki?.protocol);
+    addFacet('port', flow.loki?.sourcePort == null ? undefined : String(flow.loki.sourcePort), flow.loki?.sourcePort == null ? undefined : `Port ${flow.loki.sourcePort}`);
+    addFacet('port', flow.loki?.destinationPort == null ? undefined : String(flow.loki.destinationPort), flow.loki?.destinationPort == null ? undefined : `Port ${flow.loki.destinationPort}`);
+    addFacet('dns-name', flow.dns?.name);
+    addFacet('dns-response', flow.dns?.responseCode);
+    if (isDnsError(flow)) addFacet('dns-error', 'error', 'DNS errors');
+    if (flow.drops > 0) addFacet('drops', 'observed', 'Packet drops observed');
+    addFacet('drop-cause', flow.loki?.dropCause);
+    addFacet('tls-version', flow.tls?.versions[0]);
+    for (const message of flow.tls?.packetTypes ?? []) addFacet('tls-message', message, `TLS ${message}`);
+    for (const networkInterface of flow.loki?.interfaces ?? []) addFacet('interface', networkInterface);
+  }
+  for (const facet of facets.values()) options.push({ kind: facet.kind, id: facet.id,
+    name: facet.name, detail: `Observed on ${facet.count} ${facet.count === 1 ? 'flow' : 'flows'}` });
   return options;
 }
 
@@ -101,12 +137,28 @@ function matchesEndpoint(snapshot: Topology, filter: EndpointFilter, peer: Retur
 }
 
 function matchesFlowField(snapshot: Topology, flow: TrafficFlow, filter: FlowFilter) {
-  return filter.kind === 'direction' ? snapshot.flowDirection(flow) === filter.id : flow.dns?.responseCode === filter.id;
+  switch (filter.kind) {
+    case 'direction': return snapshot.flowDirection(flow) === filter.id;
+    case 'dns-response': return flow.dns?.responseCode === filter.id;
+    case 'protocol': return flow.loki?.protocol === filter.id;
+    case 'port': return String(flow.loki?.sourcePort ?? '') === filter.id || String(flow.loki?.destinationPort ?? '') === filter.id;
+    case 'dns-name': return flow.dns?.name === filter.id;
+    case 'dns-error': return filter.id === 'error' && isDnsError(flow);
+    case 'drops': return filter.id === 'observed' && flow.drops > 0;
+    case 'drop-cause': return flow.loki?.dropCause === filter.id;
+    case 'tls-version': return flow.tls?.versions.includes(filter.id) ?? false;
+    case 'tls-message': return flow.tls?.packetTypes.includes(filter.id) ?? false;
+    case 'interface': return flow.loki?.interfaces.includes(filter.id) ?? false;
+  }
 }
 
 export function matchesFilters(snapshot: Topology, filters: FilterOption[], flow: TrafficFlow) {
   const source = snapshot.endpoint(flow.source);
   const destination = snapshot.endpoint(flow.destination);
+  // Telemetry can outlive a placement for one scrape interval while a pod or
+  // node is being replaced. Such a flow is not renderable and must not break
+  // filtering or the topology view.
+  if (!source || !destination) return false;
   if (filters.some(filter => isFlowFilter(filter) ? !matchesFlowField(snapshot, flow, filter) :
     (filter.side === 'source' && !matchesEndpoint(snapshot, filter, source, flow.sourcePodId, flow.sourceIp)) ||
     (filter.side === 'destination' && !matchesEndpoint(snapshot, filter, destination, flow.destinationPodId, flow.destinationIp)))) return false;
@@ -119,6 +171,7 @@ export function matchesFilters(snapshot: Topology, filters: FilterOption[], flow
 export function matchesPod(snapshot: Topology, filters: EndpointFilter[], pod: Pod) {
   if (pod.placementId) {
     const peer = snapshot.endpoint(pod.placementId);
+    if (!peer) return false;
     return filters.every(filter => matchesEndpoint(snapshot, filter, peer, pod.id, pod.ip));
   }
   return filters.every(filter => {
@@ -147,6 +200,7 @@ export function filteredInventory(snapshot: Topology, filters: FilterOption[], f
 
   function includeEndpoint(id: string, podId?: string) {
     const peer = snapshot.endpoint(id);
+    if (!peer) return;
     if (peer.kind === 'external') {
       addresses.add(peer.ip);
     } else {

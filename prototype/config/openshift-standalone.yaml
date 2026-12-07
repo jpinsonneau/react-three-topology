@@ -1,0 +1,146 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kubernetes-topology
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kubernetes-topology
+  namespace: kubernetes-topology
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kubernetes-topology-read
+rules:
+  - apiGroups: ['']
+    resources: ['nodes', 'namespaces', 'pods']
+    verbs: ['get', 'list', 'watch']
+  - apiGroups: ['apps']
+    resources: ['deployments', 'daemonsets', 'statefulsets', 'replicasets']
+    verbs: ['get', 'list', 'watch']
+  - apiGroups: ['batch']
+    resources: ['jobs', 'cronjobs']
+    verbs: ['get', 'list', 'watch']
+  - apiGroups: ['metrics.k8s.io']
+    resources: ['nodes', 'pods']
+    verbs: ['get', 'list']
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kubernetes-topology-read
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kubernetes-topology-read
+subjects:
+  - kind: ServiceAccount
+    name: kubernetes-topology
+    namespace: kubernetes-topology
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kubernetes-topology-monitoring-view
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-monitoring-view
+subjects:
+  - kind: ServiceAccount
+    name: kubernetes-topology
+    namespace: kubernetes-topology
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kubernetes-topology
+  namespace: kubernetes-topology
+  labels:
+    app: kubernetes-topology
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kubernetes-topology
+  template:
+    metadata:
+      labels:
+        app: kubernetes-topology
+    spec:
+      serviceAccountName: kubernetes-topology
+      containers:
+        - name: topology
+          image: quay.io/example/kubernetes-topology:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: https
+              containerPort: 8443
+          env:
+            - name: TOPOLOGY_PATH
+              value: /network-topology
+            - name: PROMETHEUS_URL
+              value: https://thanos-querier.openshift-monitoring.svc:9091
+            - name: PROMETHEUS_CA_FILE
+              value: /var/run/secrets/openshift-service-ca/service-ca.crt
+            - name: LOKI_URL
+              value: http://loki.netobserv.svc.cluster.local:3100
+          readinessProbe:
+            httpGet:
+              scheme: HTTPS
+              path: /network-topology/
+              port: https
+          livenessProbe:
+            httpGet:
+              scheme: HTTPS
+              path: /network-topology/
+              port: https
+          volumeMounts:
+            - name: serving-cert
+              mountPath: /etc/serving-cert
+              readOnly: true
+            - name: service-ca
+              mountPath: /var/run/secrets/openshift-service-ca
+              readOnly: true
+      volumes:
+        - name: serving-cert
+          secret:
+            secretName: kubernetes-topology-serving-cert
+        - name: service-ca
+          configMap:
+            name: openshift-service-ca.crt
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kubernetes-topology
+  namespace: kubernetes-topology
+  annotations:
+    service.beta.openshift.io/serving-cert-secret-name: kubernetes-topology-serving-cert
+spec:
+  selector:
+    app: kubernetes-topology
+  ports:
+    - name: https
+      port: 8443
+      targetPort: https
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: kubernetes-topology
+  namespace: kubernetes-topology
+spec:
+  # Route the API proxy paths as well as the page. The application redirects
+  # the root path to /network-topology/ after the request reaches the server.
+  path: /
+  to:
+    kind: Service
+    name: kubernetes-topology
+  port:
+    targetPort: https
+  tls:
+    termination: reencrypt
+    insecureEdgeTerminationPolicy: Redirect

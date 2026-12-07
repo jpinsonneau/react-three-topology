@@ -6,7 +6,7 @@ import type { ElementRef, ReactNode } from 'react';
 import { Box3, Color, CubicBezierCurve3, CurvePath, Group, InstancedMesh, LineCurve3, MathUtils, Matrix4, OrthographicCamera, Quaternion, Shape, Vector3 } from 'three';
 import { compactSiteThreshold, externalMarkerSize, namespaceArrowTarget, namespaceDirections, revealNamespaceOnNodes, scopedNodeFloors } from './map';
 import type { ChildMode, NamespaceDirection, Position, Room, Route, Site } from './map';
-import { formatRate } from './topology';
+import { formatMilliseconds, formatPacketsPerSecond, formatRate } from './topology';
 import type { Layout, Metric, Topology } from './topology';
 import type { FilteredInventory } from './filters';
 import { SceneLabel } from './SceneLabel';
@@ -33,6 +33,12 @@ function movementAction(event: KeyboardEvent): MovementAction | undefined {
   if (key === 's' || event.code === 'KeyS') return 'back';
   if (key === 'd' || event.code === 'KeyD') return 'right';
   return undefined;
+}
+
+function isTypingTarget(target: EventTarget | null) {
+  const element = target as HTMLElement | null;
+  return Boolean(element?.matches?.('input, textarea, select, button, [contenteditable="true"]') ||
+    element?.closest?.('[role="region"], .group-members'));
 }
 
 const topologyEvents: typeof events = state => ({
@@ -208,6 +214,10 @@ function SiteMesh({ site, activeOwners, hoveredLabel, highlightedNamespace, name
   const externalY = site.externalLevel ?? markerSize + 0.08;
   const peerRole = highlights.get(site.id);
   const peerColor = peerRole && endpointColors[peerRole];
+  // The shared external gateway already carries the "External traffic" label.
+  // Keep labels for address-bearing peers, but avoid rendering the generic
+  // fallback a second time on the external peer itself.
+  const showExternalSiteLabel = !(site.external && site.name.trim().toLowerCase() === 'external traffic');
   const siteLabel = `site:${site.id}`;
   const siteHover = hoverEvents(siteLabel, onHover);
   const siteDetails = [site.detail];
@@ -327,7 +337,7 @@ function SiteMesh({ site, activeOwners, hoveredLabel, highlightedNamespace, name
           </group>
         );
       })}
-      <SceneLabel position={[site.x, site.external ? externalY - markerSize + 0.08 : 0.19,
+      {showExternalSiteLabel && <SceneLabel position={[site.x, site.external ? externalY - markerSize + 0.08 : 0.19,
         site.external ? site.z + Math.max(2.4, markerSize * 3.4) / 2 + 0.3 : site.z + (site.owner ? 2.84 : (site.floorDepth ?? 4.5) / 2 + 0.58)]} name={site.name} details={siteDetails}
         caption={site.hidden > 0 ? `${showChildControls ? '+' : ''}${site.hidden} ${hiddenUnit}${site.hidden === 1 ? '' : 's'}` : ownerCaption}
         color={activeOwner || browsing ? '#a8fbf2' : idle ? '#afbed2' : site.external ? '#ffe4b6' : '#edf5ff'}
@@ -336,7 +346,7 @@ function SiteMesh({ site, activeOwners, hoveredLabel, highlightedNamespace, name
         replaceOnHover={Boolean(site.namespace)} {...(site.namespace || site.external ? siteHover : {})}
         userData={{ pickPriority: site.owner ? -1 : 0 }} onClick={openSite}
         leading={<>{arrow(-1)}{ownerPodsHidden && ownerArrow(-1)}</>}
-        trailing={<>{arrow(1)}{ownerPodsHidden && ownerArrow(1)}</>} />
+        trailing={<>{arrow(1)}{ownerPodsHidden && ownerArrow(1)}</>} />}
     </group>
   );
 }
@@ -509,30 +519,69 @@ function FlowMesh({ flow, metric, running, highlighted, subdued, lane, detailLev
   }), [curve]);
   const beads = useRef<Group>(null);
   const phase = useRef(0.08);
-  const speed = 0.19 + Math.log10(1 + flow.mbps) * 0.025;
   const dns = metric === 'dns' ? dnsSeverity(flow.dns) : 0;
-  const issue = metric === 'dns' ? dns === 3 : flow.drops > 0;
   const cablePaletteColor = categoricalColor(flow.id, namespacePalette);
-  const color = issue ? '#ff8d86' : dns ? (dns === 2 ? '#f3c278' : '#6ce5bb') : metric === 'latency' && flow.rttMs === null ? '#8293aa' :
-    flow.direction !== 'internal' ? '#f3c278' : cablePaletteColor;
+  // Cable geometry and base color are independent of the selected metric.
+  // Metric tabs change labels and bubble indicators, while topology coloring
+  // continues to communicate only internal versus external traffic.
+  const color = flow.direction !== 'internal' ? '#f3c278' : cablePaletteColor;
   const trafficRadius = 0.021 + Math.log10(1 + flow.mbps) * 0.027;
-  let radius = trafficRadius;
-  if (metric === 'drops') radius = issue ? 0.09 : 0.02;
-  if (metric === 'latency') radius = 0.02 + Math.min(0.08, (flow.rttMs ?? 0) / 1000);
-  if (metric === 'dns') radius = 0.025 + Math.min(0.09, (flow.dns?.latencyMs ?? 0) / 1400);
+  const radius = trafficRadius;
   const active = hovered || listHovered || highlighted;
-  const opacity = active ? (metric === 'traffic' ? 0.78 : 1) : subdued ? 0.19 : metric === 'traffic' ? 0.62 : metric === 'drops' && !issue ? 0.3 : 0.9;
-  const beadCount = detailLevel >= 2 && !subdued ? flow.mbps > 100 ? 4 : 2 : 0;
+  const opacity = active ? 0.78 : subdued ? 0.19 : 0.62;
+  const trafficBeadCount = Math.min(8, Math.max(2, 2 + Math.ceil(Math.log10(1 + Math.max(0, flow.mbps)) * 2)));
+  // The traffic layer is always present; metric tabs alter its speed and
+  // color semantics instead of replacing it with a different animation.
+  const beadCount = detailLevel >= 2 && !subdued ? trafficBeadCount : 0;
+  // Drops are packets/s while traffic is Mb/s. Estimate packets from the
+  // traffic rate to turn the two signals into a visible red/white ratio.
+  const estimatedPackets = Math.max(1, flow.mbps * 1e6 / (8 * 1200));
+  const dropRatio = Math.min(1, flow.drops / (flow.drops + estimatedPackets));
+  const redBeads = flow.drops > 0 ? Math.max(1, Math.ceil(beadCount * dropRatio)) : 0;
+  const latencySpeed = flow.rttMs == null ? 0.8 : 1 / (1 + Math.min(8, flow.rttMs / 80));
+  const dnsSpeed = flow.dns?.latencyMs == null ? 0.8 : 1 / (1 + Math.min(8, flow.dns.latencyMs / 80));
+  const speed = (0.19 + Math.log10(1 + flow.mbps) * 0.025) *
+    (metric === 'latency' ? latencySpeed : metric === 'dns' ? dnsSpeed : metric === 'tls' && flow.tls?.packetTypes.includes('Handshake') ? 0.72 : 1);
+  const tlsHandshake = Boolean(flow.tls?.packetTypes.some(type => /hello|handshake/i.test(type)));
+  const secondaryColor = dns === 3 ? '#ff625f' : flow.drops > 0 ? '#ff625f' : tlsHandshake ? '#c3b8ff' :
+    flow.rttMs != null && flow.rttMs >= 50 ? '#b7a5ff' : '#d6fcff';
+  const beadColors = Array.from({ length: beadCount }, (_, index) => {
+    if (metric === 'drops') return index < redBeads ? '#ff625f' : '#f4fbff';
+    if (metric === 'dns') return dns === 3 ? '#ff625f' : dns === 2 ? '#f3c278' : '#d6fcff';
+    if (metric === 'tls') return tlsHandshake ? '#f3c278' : '#d6fcff';
+    if (metric === 'latency') return flow.rttMs != null && flow.rttMs >= 50 ? '#b7a5ff' : '#d6fcff';
+    return secondaryColor;
+  });
+  const beadOpacity = metric === 'traffic' ? 0.86 : 0.92;
   const beadRadius = Math.max(0.062, radius * 1.1);
-  const metricLabel = metric === 'traffic' ? formatRate(flow.mbps) : metric === 'drops' ? `${flow.drops}/s drops` :
-    metric === 'latency' ? (flow.rttMs === null ? 'RTT unavailable' : `${flow.rttMs} ms RTT`) :
-    flow.dns ? `${flow.dns.responseCode} · ${flow.dns.latencyMs == null ? 'latency unavailable' : `${flow.dns.latencyMs} ms`}` : 'No DNS data';
+  const metricLabel = metric === 'traffic'
+    ? flow.mbps > 0 ? formatRate(flow.mbps) : undefined
+    : metric === 'drops'
+      ? flow.drops > 0 ? formatPacketsPerSecond(flow.drops) : undefined
+      : metric === 'latency'
+        ? flow.rttMs === null ? undefined : `${formatMilliseconds(flow.rttMs)} RTT`
+        : metric === 'tls'
+          ? flow.tls ? `TLS ${flow.tls.packetTypes[0] ?? flow.tls.versions[0] ?? 'observed'}` : undefined
+          : flow.dns
+          ? `${flow.dns.responseCode !== 'UNKNOWN' ? flow.dns.responseCode : 'DNS'}${flow.dns.latencyMs == null ? '' : ` · ${formatMilliseconds(flow.dns.latencyMs)}`}`
+          : undefined;
   const metricDetails = [
     `${flow.source.name} → ${flow.destination.name}`,
-    `${formatRate(flow.mbps)} traffic · ${flow.drops}/s drops`,
-    flow.rttMs === null ? 'TCP RTT unavailable' : `${flow.rttMs} ms TCP RTT`,
-    flow.dns ? `DNS ${flow.dns.responseCode}${flow.dns.latencyMs == null ? '' : ` · ${flow.dns.latencyMs} ms`}` : 'No DNS observation',
-    ...(bidirectional && reverseRoute ? [`Reverse: ${metric === 'traffic' ? formatRate(reverseRoute.mbps) : metric === 'drops' ? `${reverseRoute.drops}/s drops` : reverseRoute.rttMs === null ? 'RTT unavailable' : `${reverseRoute.rttMs} ms`}`, `Combined traffic: ${formatRate(flow.mbps + reverseRoute.mbps)}`] : []),
+    ...(flow.mbps > 0 ? [`${formatRate(flow.mbps)} traffic`] : []),
+    ...(flow.drops > 0 ? [formatPacketsPerSecond(flow.drops)] : []),
+    ...(flow.rttMs !== null ? [`${formatMilliseconds(flow.rttMs)} TCP RTT`] : []),
+    ...(flow.dns ? [`DNS ${flow.dns.responseCode !== 'UNKNOWN' ? flow.dns.responseCode : 'observation'}${flow.dns.latencyMs == null ? '' : ` · ${formatMilliseconds(flow.dns.latencyMs)}`}`] : []),
+    ...(flow.dns?.name ? [`DNS name: ${flow.dns.name}${flow.dns.queryType ? ` · ${flow.dns.queryType}` : ''}`] : []),
+    ...(flow.loki?.protocol ? [`${flow.loki.protocol}${flow.loki.sourcePort == null && flow.loki.destinationPort == null ? '' : ` ${flow.loki.sourcePort ?? '—'} → ${flow.loki.destinationPort ?? '—'}`}`] : []),
+    ...(flow.loki?.bytes != null || flow.loki?.packets != null ? [`${flow.loki.packets?.toLocaleString() ?? '—'} packets · ${flow.loki.bytes?.toLocaleString() ?? '—'} bytes`] : []),
+    ...(flow.loki?.interfaces.length ? [`Interfaces: ${flow.loki.interfaces.join(', ')}`] : []),
+    ...(flow.loki?.flags.length ? [`Flags: ${flow.loki.flags.join(', ')}`] : []),
+    ...(flow.loki?.dropCause ? [`Drop cause: ${flow.loki.dropCause}`] : []),
+    ...(flow.tls?.versions.length ? [`TLS version: ${flow.tls.versions.join(', ')}`] : []),
+    ...(flow.tls?.flags.length ? [`TLS flags: ${flow.tls.flags.join(', ')}`] : []),
+    ...(flow.tls?.groups.length ? [`TLS group: ${flow.tls.groups.join(', ')}`] : []),
+    ...(flow.tls?.packetTypes.length ? [`TLS packet: ${flow.tls.packetTypes.join(', ')}`] : []),
+    ...(bidirectional && reverseRoute ? [`Reverse: ${metric === 'traffic' ? reverseRoute.mbps > 0 ? formatRate(reverseRoute.mbps) : undefined : metric === 'drops' ? reverseRoute.drops > 0 ? formatPacketsPerSecond(reverseRoute.drops) : undefined : reverseRoute.rttMs === null ? undefined : formatMilliseconds(reverseRoute.rttMs)}`, `Combined traffic: ${formatRate(flow.mbps + reverseRoute.mbps)}`].filter(Boolean) : []),
   ];
 
   useFrame((_, delta) => {
@@ -572,7 +621,7 @@ function FlowMesh({ flow, metric, running, highlighted, subdued, lane, detailLev
           <meshBasicMaterial color={color} />
         </mesh>
       )}
-      {detailLevel >= 2 && (internal ? internalLabelPlacements.map((placement, index) => <SceneLabel key={`internal-label-${index}`} position={placement.position}
+      {detailLevel >= 2 && metricLabel && (internal ? internalLabelPlacements.map((placement, index) => <SceneLabel key={`internal-label-${index}`} position={placement.position}
         name={`${bidirectional ? '↔ ' : ''}${metricLabel}`} color={color} scale={0.5} visible={!subdued} hovered={active}
         screenSpace heading={placement.heading} verticalAligned replaceOnHover details={metricDetails} userData={{ pickPriority: -3 }} />) :
         <SceneLabel position={(() => { const point = curve.getPointAt(0.5).add(new Vector3(0, 0.28, 0)); return [point.x, point.y, point.z] as Position; })()} name={`${bidirectional ? '↔ ' : ''}${metricLabel}`}
@@ -583,7 +632,7 @@ function FlowMesh({ flow, metric, running, highlighted, subdued, lane, detailLev
           return (
             <mesh key={index} position={point}>
               <sphereGeometry args={[beadRadius, 8, 6]} />
-              <meshBasicMaterial color={issue ? '#ffe1ad' : '#d6fcff'} />
+              <meshBasicMaterial color={beadColors[index]} transparent opacity={beadOpacity} />
             </mesh>
           );
         })}
@@ -794,6 +843,7 @@ function CompactSites({ sites, hoveredLabel, highlightedNamespace, onPick, onHov
         if (site.resource?.kind === 'pod') details.unshift(site.resource.pod.ip);
         if (site.owner) details.push(`${site.owner.kind} · ${site.owner.pods.length} pods`);
         if (site.pods !== undefined) details.push(`${site.pods} ${site.pods === 1 ? 'pod' : 'pods'}`);
+        if (site.external && site.name.trim().toLowerCase() === 'external traffic') return null;
         return <SceneLabel key={site.id} position={markerLabelPosition(site)} name={site.name}
           color={site.external || site.resource?.kind === 'ip' ? '#ffe4b6' : '#edf5ff'} details={details} scale={0.9}
           visible={labels.includes(site)} hovered={hovered === site} screenSpace replaceOnHover
@@ -1269,18 +1319,15 @@ function OrthographicView({ zoom, centerZ, compact, focusRoute, focusSite, focus
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
-      if (event.ctrlKey && (event.code === 'Space' || event.key === ' ')) {
-        event.preventDefault();
-        onKeyboardDebug?.();
-        return;
-      }
+      // Camera shortcuts are global window listeners, so explicitly leave
+      // focused filter/search controls alone. Typing `v`, movement letters,
+      // or Ctrl+Space must never change the topology camera or debug state.
+      if (isTypingTarget(event.target)) return;
       if (event.key.toLowerCase() === 'v') {
         event.preventDefault();
         onKeyboardCameraMode?.();
         return;
       }
-      const target = event.target as HTMLElement | null;
-      if (target?.matches('input, textarea, select, button, [contenteditable="true"]') || target?.closest('[role="region"], .group-members')) return;
       const orbit = controls.current;
       if (!orbit) return;
       if (event.key === 'Home') {
@@ -1454,6 +1501,8 @@ function FirstPersonView({ sites, width, depth, centerZ, targetSite, targetNeste
   const controls = useRef<any>(null);
   const heldKeys = useRef(new Set<string>());
   const initialized = useRef(false);
+  const walkPhase = useRef(0);
+  const bobOffset = useRef(new Vector3());
   const targetPosition = useMemo(() => {
     if (!targetSite) return undefined;
     const nestedFloor = targetNestedId ? targetSite.floors.find(floor => floor.namespace === targetNestedId) : undefined;
@@ -1491,9 +1540,7 @@ function FirstPersonView({ sites, width, depth, centerZ, targetSite, targetNeste
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
-      if (event.ctrlKey && (event.code === 'Space' || event.key === ' ')) {
-        event.preventDefault(); onKeyboardDebug?.(); return;
-      }
+      if (isTypingTarget(event.target)) return;
       if (event.key.toLowerCase() === 'v') {
         event.preventDefault(); onKeyboardCameraMode?.(); return;
       }
@@ -1525,6 +1572,12 @@ function FirstPersonView({ sites, width, depth, centerZ, targetSite, targetNeste
 
   useFrame((_, delta) => {
     const keys = heldKeys.current;
+    // Remove the previous frame's bob before applying movement. This keeps
+    // the walking animation purely visual and prevents it from accumulating
+    // into the camera's actual position.
+    camera.position.sub(bobOffset.current);
+    bobOffset.current.set(0, 0, 0);
+    camera.position.y = 1.7;
     if (!keys.size) return;
     const amount = Math.min(delta, 0.05) * 8;
     if (keys.has('rotate:ArrowLeft') || keys.has('rotate:left')) camera.rotation.y += amount * 0.55;
@@ -1545,11 +1598,22 @@ function FirstPersonView({ sites, width, depth, centerZ, targetSite, targetNeste
     if (!move.lengthSq()) return;
     const nextX = MathUtils.clamp(camera.position.x + move.x, -width / 2 - 8, width / 2 + 8);
     const nextZ = MathUtils.clamp(camera.position.z + move.z, centerZ - depth / 2 - 8, centerZ + depth / 2 + 8);
-    if (!obstacles.some(obstacle => nextX > obstacle.left && nextX < obstacle.right && nextZ > obstacle.back && nextZ < obstacle.front)) {
+    const blocked = obstacles.some(obstacle => nextX > obstacle.left && nextX < obstacle.right && nextZ > obstacle.back && nextZ < obstacle.front);
+    if (!blocked) {
       camera.position.x = nextX;
       camera.position.z = nextZ;
     }
-    camera.position.y = 1.7;
+    if (blocked) return;
+
+    // A restrained head-bob makes keyboard/trackpad walking feel grounded
+    // without obscuring labels. It scales with the actual movement and is
+    // applied only after a successful step, so blocked movement stays still.
+    walkPhase.current = (walkPhase.current + Math.min(delta, 0.05) * 10) % (Math.PI * 2);
+    const stepIntensity = Math.min(1, move.length() / 0.22);
+    const bobSide = Math.sin(walkPhase.current * 0.5) * 0.014 * stepIntensity;
+    const bobUp = Math.abs(Math.sin(walkPhase.current)) * 0.035 * stepIntensity;
+    bobOffset.current.set(right.x * bobSide, bobUp, right.z * bobSide);
+    camera.position.add(bobOffset.current);
   });
 
   return <>
@@ -1631,6 +1695,21 @@ class SceneBoundary extends Component<{ children: ReactNode }, { failed: boolean
 }
 
 export function Scene(props: SceneProps) {
+  // Keep the debug shortcut outside the camera-mode components. Pointer-lock
+  // and first-person controls can otherwise consume the key event before the
+  // mode-specific handler sees it. A single window listener also avoids the
+  // overview/first-person handlers toggling the state twice on mode changes.
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if (isTypingTarget(event.target)) return;
+      if (event.ctrlKey && (event.code === 'Space' || event.key === ' ')) {
+        event.preventDefault();
+        props.onKeyboardDebug?.();
+      }
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [props.onKeyboardDebug]);
   // Frame from the currently built map, not the full snapshot. A namespace
   // filter can reduce the visible map to a handful of sites while the
   // cluster still contains hundreds of owners/pods; using the snapshot count

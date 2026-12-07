@@ -5,7 +5,15 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:mock": "VITE_DATA_SOURCE=mock vite",
+    "dev:kubernetes": "node scripts/dev-kubernetes.mjs",
+    "dev:kind": "KUBE_CONTEXT=kind-kind node scripts/dev-kubernetes.mjs",
     "build": "tsc --noEmit && vite build",
+    "build:openshift-console": "VITE_DATA_SOURCE=kubernetes VITE_KUBE_API_PREFIX=/api/kubernetes VITE_PROMETHEUS_API_PREFIX=/api/proxy/plugin/kubernetes-topology/prometheus npm run build",
+    "build:openshift": "VITE_DATA_SOURCE=kubernetes VITE_KUBE_API_PREFIX=/api/kubernetes VITE_PROMETHEUS_API_PREFIX=/api/prometheus VITE_LOKI_API_PREFIX=/api/loki npm run build",
+    "start:openshift": "node server/cluster-proxy.mjs",
+    "build:rosa": "npm run build:openshift",
+    "start:rosa": "npm run start:openshift",
     "test:paging": "node scripts/test-paging.mjs",
     "test:ui": "vitest run",
     "preview": "vite preview"

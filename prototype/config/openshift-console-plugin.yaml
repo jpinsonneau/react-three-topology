@@ -1,0 +1,119 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kubernetes-topology
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kubernetes-topology
+  namespace: kubernetes-topology
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kubernetes-topology
+  namespace: kubernetes-topology
+  labels:
+    app: kubernetes-topology
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kubernetes-topology
+  template:
+    metadata:
+      labels:
+        app: kubernetes-topology
+    spec:
+      serviceAccountName: kubernetes-topology
+      containers:
+        - name: frontend
+          image: quay.io/example/kubernetes-topology:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: https
+              containerPort: 8443
+          readinessProbe:
+            httpGet:
+              scheme: HTTPS
+              path: /
+              port: https
+          livenessProbe:
+            httpGet:
+              scheme: HTTPS
+              path: /
+              port: https
+          volumeMounts:
+            - name: serving-cert
+              mountPath: /etc/serving-cert
+              readOnly: true
+      volumes:
+        - name: serving-cert
+          secret:
+            secretName: kubernetes-topology-serving-cert
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kubernetes-topology
+  namespace: kubernetes-topology
+  annotations:
+    service.beta.openshift.io/serving-cert-secret-name: kubernetes-topology-serving-cert
+spec:
+  selector:
+    app: kubernetes-topology
+  ports:
+    - name: https
+      port: 9443
+      targetPort: https
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: kubernetes-topology
+  namespace: kubernetes-topology
+spec:
+  # Set a host if a stable hostname is required. Without one, OpenShift
+  # assigns a cluster-generated host under the ingress domain.
+  path: /network-topology
+  to:
+    kind: Service
+    name: kubernetes-topology
+  port:
+    targetPort: https
+  tls:
+    termination: reencrypt
+    insecureEdgeTerminationPolicy: Redirect
+---
+apiVersion: console.openshift.io/v1
+kind: ConsolePlugin
+metadata:
+  name: kubernetes-topology
+spec:
+  displayName: Kubernetes topology
+  backend:
+    type: Service
+    service:
+      name: kubernetes-topology
+      namespace: kubernetes-topology
+      port: 9443
+      basePath: /
+  proxy:
+    - alias: prometheus
+      authorization: UserToken
+      endpoint:
+        type: Service
+        service:
+          name: thanos-querier
+          namespace: openshift-monitoring
+          port: 9091
+
+# The Route above exposes the custom page directly at:
+# https://<route-host>/network-topology
+#
+# The ConsolePlugin below is optional. Enable it in the console operator
+# configuration only when Console integration is desired. Build the frontend
+# with:
+# VITE_KUBE_API_PREFIX=/api/kubernetes
+# VITE_PROMETHEUS_API_PREFIX=/api/proxy/plugin/kubernetes-topology/prometheus

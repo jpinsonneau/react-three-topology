@@ -1,0 +1,11 @@
+apiVersion: v2
+name: kubernetes-topology
+description: Standalone OpenShift deployment for the Kubernetes 3D network topology viewer
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - kubernetes
+  - openshift
+  - netobserv
+  - topology

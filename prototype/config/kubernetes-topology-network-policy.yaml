@@ -1,0 +1,62 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kubernetes-topology-egress
+  namespace: kubernetes-topology
+  labels:
+    app.kubernetes.io/part-of: kubernetes-topology
+spec:
+  podSelector:
+    matchLabels:
+      app: kubernetes-topology
+  policyTypes:
+    - Egress
+  egress:
+    # Cluster DNS is required for all service-name based upstreams.
+    - to:
+        - ipBlock:
+            cidr: 172.30.0.10/32
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: openshift-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+        - protocol: UDP
+          port: 5353
+        - protocol: TCP
+          port: 5353
+    # Kubernetes service API (the in-cluster service is 172.30.0.1:443 on
+    # this OpenShift cluster). The namespace selectors cover API backends in
+    # clusters where the service is routed through control-plane pods.
+    - to:
+        - ipBlock:
+            cidr: 172.30.0.1/32
+        - ipBlock:
+            cidr: 172.20.0.1/32
+        - namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values: [openshift-apiserver, openshift-kube-apiserver]
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 6443
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: openshift-monitoring
+      ports:
+        - protocol: TCP
+          port: 9091
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: netobserv
+      ports:
+        - protocol: TCP
+          port: 3100

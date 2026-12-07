@@ -1,0 +1,29 @@
+# Grant a user or service account permission to reach the Prometheus Service
+# through the Kubernetes API Service proxy. This does not grant direct access
+# to Prometheus credentials and does not expose a token to the browser.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: topology-prometheus-proxy
+  namespace: monitoring
+rules:
+  - apiGroups: ['']
+    resources: ['services/proxy']
+    resourceNames: ['prometheus']
+    verbs: ['get']
+
+# Bind this Role to the identity used by kubectl proxy or to a backend service
+# account. Replace the subject values for the deployment environment.
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: topology-prometheus-proxy
+  namespace: monitoring
+subjects:
+  - kind: User
+    name: REPLACE_ME
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: topology-prometheus-proxy
