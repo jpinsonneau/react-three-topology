@@ -1,9 +1,22 @@
 import { createInventory } from './topology';
 import type { ClusterNode, ExternalPeer, LokiFlowDetails, Placement, Pod, ResourceUsage, Topology, TrafficFlow, TlsDetails, WorkloadKind, WorkloadOwner } from './topology';
 
-const apiPrefix = import.meta.env.VITE_KUBE_API_PREFIX ?? '/kube-api';
-const prometheusPrefix = import.meta.env.VITE_PROMETHEUS_API_PREFIX ?? '/prometheus-api';
-const lokiPrefix = import.meta.env.VITE_LOKI_API_PREFIX ?? '/loki-api';
+let apiPrefix = import.meta.env.VITE_KUBE_API_PREFIX ?? '/kube-api';
+let prometheusPrefix = import.meta.env.VITE_PROMETHEUS_API_PREFIX ?? '/prometheus-api';
+let lokiPrefix = import.meta.env.VITE_LOKI_API_PREFIX ?? '/loki-api';
+
+export type KubernetesEndpointConfig = {
+  apiPrefix?: string;
+  prometheusPrefix?: string;
+  lokiPrefix?: string;
+};
+
+/** Configure the browser-side API paths used by embedded integrations such as Headlamp. */
+export function configureKubernetesEndpoints(config: KubernetesEndpointConfig) {
+  if (config.apiPrefix !== undefined) apiPrefix = config.apiPrefix.replace(/\/$/, '');
+  if (config.prometheusPrefix !== undefined) prometheusPrefix = config.prometheusPrefix.replace(/\/$/, '');
+  if (config.lokiPrefix !== undefined) lokiPrefix = config.lokiPrefix.replace(/\/$/, '');
+}
 
 type KubernetesObject = {
   metadata?: {

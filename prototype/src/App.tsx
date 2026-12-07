@@ -464,10 +464,22 @@ function RouteDetails({ route, focusedFlow, metric, close, resources, onFlow, on
   );
 }
 
-export function App() {
-  const kubernetesAvailable = kubernetesDataSourceEnabled();
-  const [dataSource, setDataSource] = useState<DataSourceKind>(() => kubernetesAvailable ? 'kubernetes' : 'mock');
-  const [sourceSettings, setSourceSettings] = useState<SourceSettings>({ kubernetes: kubernetesAvailable, prometheus: true, loki: true });
+export type TopologyAppProps = {
+  /** Override the standalone Vite data-source detection for an embedded host. */
+  kubernetesAvailable?: boolean;
+  initialDataSource?: 'mock' | 'kubernetes';
+  initialSourceSettings?: Partial<SourceSettings>;
+};
+
+export function App({ kubernetesAvailable: kubernetesOverride, initialDataSource, initialSourceSettings }: TopologyAppProps = {}) {
+  const kubernetesAvailable = kubernetesOverride ?? kubernetesDataSourceEnabled();
+  const initialSettings: SourceSettings = {
+    kubernetes: initialSourceSettings?.kubernetes ?? kubernetesAvailable,
+    prometheus: initialSourceSettings?.prometheus ?? true,
+    loki: initialSourceSettings?.loki ?? true,
+  };
+  const [dataSource, setDataSource] = useState<DataSourceKind>(() => initialDataSource ?? (kubernetesAvailable ? 'kubernetes' : 'mock'));
+  const [sourceSettings, setSourceSettings] = useState<SourceSettings>(initialSettings);
   const [snapshot, setSnapshot] = useState<Topology | null>(() => kubernetesAvailable ? null : defaultSnapshot);
   const [capabilities, setCapabilities] = useState<KubernetesCapabilities>();
   const [connectionError, setConnectionError] = useState<string>();

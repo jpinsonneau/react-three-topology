@@ -20,6 +20,11 @@
     "prototype:test": "npm --prefix prototype run test:ui",
     "prototype:test:paging": "npm --prefix prototype run test:paging",
     "prototype:preview": "npm --prefix prototype run preview",
+    "headlamp:install": "npm --prefix headlamp-plugin install",
+    "headlamp:start": "npm --prefix headlamp-plugin run start",
+    "headlamp:build": "npm --prefix headlamp-plugin run build",
+    "headlamp:package": "npm --prefix headlamp-plugin run package",
+    "headlamp:test": "npm --prefix headlamp-plugin run test",
     "clean": "rm -rf dist",
     "rollup": "npm run clean && rollup -c"
   },
