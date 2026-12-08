@@ -1,6 +1,0 @@
-FROM nginx:1.27-alpine
-
-COPY dist/ /usr/share/nginx/html/
-COPY config/nginx-console.conf /etc/nginx/conf.d/default.conf
-
-EXPOSE 8443

@@ -1,68 +1,53 @@
 {
-  "name": "@jpinsonneau/react-three-topology",
-  "publishConfig": {
-    "registry": "https://registry.npmjs.org"
-  },
-  "version": "0.0.3",
-  "description": "A 3D network topology viewer",
-  "scripts": {
-    "dev": "npm --prefix prototype run dev",
-    "prototype:dev": "npm --prefix prototype run dev",
-    "prototype:dev:mock": "npm --prefix prototype run dev:mock",
-    "prototype:dev:kubernetes": "npm --prefix prototype run dev:kubernetes",
-    "prototype:dev:kind": "npm --prefix prototype run dev:kind",
-    "prototype:build": "npm --prefix prototype run build",
-    "prototype:build:openshift-console": "npm --prefix prototype run build:openshift-console",
-    "prototype:build:openshift": "npm --prefix prototype run build:openshift",
-    "prototype:build:rosa": "npm --prefix prototype run build:rosa",
-    "prototype:start:openshift": "npm --prefix prototype run start:openshift",
-    "prototype:start:rosa": "npm --prefix prototype run start:rosa",
-    "prototype:test": "npm --prefix prototype run test:ui",
-    "prototype:test:paging": "npm --prefix prototype run test:paging",
-    "prototype:preview": "npm --prefix prototype run preview",
-    "headlamp:install": "npm --prefix headlamp-plugin install",
-    "headlamp:dev:kind": "node scripts/headlamp-kind.mjs",
-    "headlamp:start": "npm --prefix headlamp-plugin run start",
-    "headlamp:build": "npm --prefix headlamp-plugin run build",
-    "headlamp:package": "npm --prefix headlamp-plugin run package",
-    "headlamp:test": "npm --prefix headlamp-plugin run test",
-    "clean": "rm -rf dist",
-    "rollup": "npm run clean && rollup -c"
-  },
+  "name": "kubernetes-topology",
+  "version": "0.1.0",
+  "private": true,
+  "description": "3D Kubernetes topology viewer and Headlamp plugin",
+  "license": "Apache-2.0",
   "author": "Julien Pinsonneau",
-  "license": "Apache v2",
-  "devDependencies": {
-    "@rollup/plugin-commonjs": "^22.0.1",
-    "@rollup/plugin-node-resolve": "^13.3.0",
-    "@rollup/plugin-typescript": "^8.3.4",
-    "@types/react": "^17.0.1",
-    "@types/react-dom": "^17.0.1",
-    "@types/three": "^0.141.0",
-    "rollup": "^2.77.2",
-    "rollup-plugin-dts": "^4.2.2",
-    "tslib": "^2.4.0",
-    "typescript": "4.7.4"
-  },
-  "browser": {
-    "fs": false,
-    "path": false,
-    "os": false
-  },
-  "main": "dist/cjs/index.js",
-  "module": "dist/esm/index.js",
-  "files": [
-    "dist"
+  "workspaces": [
+    "app",
+    "headlamp-plugin"
   ],
-  "types": "dist/index.d.ts",
-  "dependencies": {
-    "rollup-plugin-import-css": "^3.0.3",
-    "@react-three/drei": "^8.20.2",
-    "@react-three/fiber": "^7.0.27",
-    "lodash": "^4.17.21",
-    "three": "^0.142.0"
+  "devDependencies": {
+    "@types/react": "18.3.32",
+    "@types/react-dom": "18.3.7"
   },
-  "peerDependencies": {
-    "react": "^17.0.1",
-    "react-dom": "^17.0.1"
+  "scripts": {
+    "dev": "npm run dev -w kubernetes-topology-app",
+    "dev:mock": "npm run dev:mock -w kubernetes-topology-app",
+    "dev:kubernetes": "npm run dev:kubernetes -w kubernetes-topology-app",
+    "dev:kind": "npm run dev:kind -w kubernetes-topology-app",
+    "build": "npm run build -w kubernetes-topology-app",
+    "build:openshift-console": "npm run build:openshift-console -w kubernetes-topology-app",
+    "build:openshift": "npm run build:openshift -w kubernetes-topology-app",
+    "build:rosa": "npm run build:rosa -w kubernetes-topology-app",
+    "start:openshift": "npm run start:openshift -w kubernetes-topology-app",
+    "start:rosa": "npm run start:rosa -w kubernetes-topology-app",
+    "test": "npm run test:ui -w kubernetes-topology-app",
+    "test:paging": "npm run test:paging -w kubernetes-topology-app",
+    "check:dependencies": "node scripts/check-workspaces.mjs",
+    "preview": "npm run preview -w kubernetes-topology-app",
+    "prototype:dev": "npm run dev",
+    "prototype:dev:mock": "npm run dev:mock",
+    "prototype:dev:kubernetes": "npm run dev:kubernetes",
+    "prototype:dev:kind": "npm run dev:kind",
+    "prototype:build": "npm run build",
+    "prototype:build:openshift-console": "npm run build:openshift-console",
+    "prototype:build:openshift": "npm run build:openshift",
+    "prototype:build:rosa": "npm run build:rosa",
+    "prototype:start:openshift": "npm run start:openshift",
+    "prototype:start:rosa": "npm run start:rosa",
+    "prototype:test": "npm run test",
+    "prototype:test:paging": "npm run test:paging",
+    "prototype:preview": "npm run preview",
+    "headlamp:install": "npm install",
+    "headlamp:dev:kind": "node scripts/headlamp/dev-kind.mjs",
+    "headlamp:start": "npm run start -w kubernetes-topology-headlamp-plugin",
+    "headlamp:build": "npm run build -w kubernetes-topology-headlamp-plugin",
+    "headlamp:tsc": "npm run tsc -w kubernetes-topology-headlamp-plugin",
+    "headlamp:package": "npm run package -w kubernetes-topology-headlamp-plugin",
+    "headlamp:test": "npm run test -w kubernetes-topology-headlamp-plugin",
+    "clean": "rm -rf app/dist"
   }
 }

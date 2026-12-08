@@ -1,0 +1,39 @@
+{
+  "name": "kubernetes-topology-app",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "dev:mock": "node scripts/dev-mock.mjs",
+    "dev:kubernetes": "node scripts/dev-kubernetes.mjs",
+    "dev:kind": "KUBE_CONTEXT=kind-kind node scripts/dev-kubernetes.mjs",
+    "build": "tsc --noEmit && vite build",
+    "build:openshift-console": "VITE_DATA_SOURCE=kubernetes VITE_KUBE_API_PREFIX=/api/kubernetes VITE_PROMETHEUS_API_PREFIX=/api/proxy/plugin/kubernetes-topology/prometheus npm run build",
+    "build:openshift": "VITE_DATA_SOURCE=kubernetes VITE_KUBE_API_PREFIX=/api/kubernetes VITE_PROMETHEUS_API_PREFIX=/api/prometheus VITE_LOKI_API_PREFIX=/api/loki npm run build",
+    "start:openshift": "node server/cluster-proxy.mjs",
+    "build:rosa": "npm run build:openshift",
+    "start:rosa": "npm run start:openshift",
+    "test:paging": "node scripts/test-paging.mjs",
+    "test:ui": "vitest run",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@react-three/drei": "^9.122.0",
+    "@react-three/fiber": "^8.18.0",
+    "lucide-react": "^0.468.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "three": "^0.173.0"
+  },
+  "devDependencies": {
+    "@testing-library/react": "^16.3.3",
+    "@types/react": "^18.3.0",
+    "@types/react-dom": "^18.3.0",
+    "@types/three": "^0.173.0",
+    "jsdom": "^27.0.1",
+    "typescript": "^5.7.0",
+    "vite": "^6.4.0",
+    "vitest": "^3.2.7"
+  }
+}

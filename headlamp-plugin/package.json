@@ -5,7 +5,7 @@
   "private": true,
   "description": "3D Kubernetes network topology viewer for Headlamp",
   "scripts": {
-    "prepare:deps": "node ../scripts/prepare-headlamp-plugin-deps.mjs",
+    "prepare:deps": "node ../scripts/headlamp/prepare-plugin-deps.mjs",
     "start": "npm run prepare:deps && NODE_ENV=production headlamp-plugin start",
     "build": "npm run prepare:deps && headlamp-plugin build",
     "package": "headlamp-plugin package",
@@ -27,8 +27,5 @@
     "@react-three/fiber": "^8.18.0",
     "lucide-react": "^0.468.0",
     "three": "^0.173.0"
-  },
-  "overrides": {
-    "typescript": "5.6.2"
   }
 }

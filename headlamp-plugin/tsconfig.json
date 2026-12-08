@@ -1,5 +1,5 @@
 {
-  "extends": "./node_modules/@kinvolk/headlamp-plugin/config/plugins-tsconfig.json",
+  "extends": "../node_modules/@kinvolk/headlamp-plugin/config/plugins-tsconfig.json",
   "compilerOptions": {
     "baseUrl": ".",
     "target": "ES2022",
@@ -7,8 +7,8 @@
     "moduleResolution": "Bundler",
     "lib": ["ES2022", "DOM"],
     "paths": {
-      "@topology/*": ["../prototype/src/*"]
+      "@topology/*": ["../app/src/*"]
     }
   },
-  "include": ["src/**/*.ts", "src/**/*.tsx", "../prototype/src/**/*.ts", "../prototype/src/**/*.tsx"]
+  "include": ["src/**/*.ts", "src/**/*.tsx", "../app/src/**/*.ts", "../app/src/**/*.tsx"]
 }

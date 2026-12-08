@@ -1,26 +1,38 @@
-# React Three Topology
-A 3D network topology viewer based on react-three-fiber (a react renderer for three.js) and drei (useful helpers for react-three-fiber)
+# Kubernetes 3D Topology
 
-This project is borned on the following observations: 
-- it is almost impossible to have a good overview of your network
-- drawing each connection on a flat representation is hard to read
-- it is difficult to understand ownership and relations between objects without a concrete representation
+A standalone and embeddable 3D view of Kubernetes inventory, workload health, and network traffic. The app can run on generated mock data, connect to a Kubernetes cluster, or run as a Headlamp plugin.
 
-This project is inspired of Building Information Modeling in constructions fields where a single 3D model contains all the items of your project and their related metadas in a single source of truth.
+## Quick start
 
-## Kubernetes prototype
+```sh
+npm ci
+npm run dev:mock
+```
 
-The [standalone prototype](prototype/README.md) explores mock Kubernetes network traffic with node and namespace layouts.
+For a local cluster, see [Development](docs/development.md). Deployment options and authentication are covered in [Deployment](docs/deployment.md) and [Data sources](docs/data-sources.md).
+The source boundaries are described in [Architecture](docs/architecture.md).
 
-# TODOs
-- [X] First implementation with a 3D node and namespace layout
-- [ ] Add testing
-- [ ] Allow disposition alternatives
-  - [ ] Flat projects rendering (no Node representation)
-  - [ ] Geographic rendering (based on geo coordinates)
-  - ...
-- [ ] Add drag & drop capabilities
-- [ ] Optimize rendering
+## Repository layout
 
-# Contribute
-Feel free to open issues, PRs or fork this for your needs. I'm actively looking for contributors on both design and coding sides
+- `app/` — standalone Vite/React application and 3D viewer.
+- `headlamp-plugin/` — Headlamp route and plugin packaging.
+- `deploy/helm/` — Helm chart for the standalone authenticated service.
+- `deploy/openshift/` — OpenShift, Console proxy, and NetObserv manifests.
+- `deploy/standalone/` — container definitions for standalone cluster deployment.
+- `scripts/headlamp/` — local Headlamp plus Kind development helpers.
+
+The app source is organized into `ui/`, `engine/`, `adapters/`, `mock/`, `models/`, and `core/` under `app/src/`. The original v1 library and its React application example have been removed; the maintained product is the standalone viewer and its Headlamp integration.
+
+## Useful commands
+
+| Command | Purpose |
+| --- | --- |
+| `npm run dev:mock` | Start the app with generated data |
+| `npm run dev:kubernetes` | Start the app against the current kube context via `kubectl proxy` |
+| `npm run dev:kind` | Start against the `kind-kind` context |
+| `npm run build` | Type-check and build the standalone app |
+| `npm test` | Run app tests |
+| `npm run headlamp:dev:kind` | Build the plugin, create/reuse a Kind demo cluster, and launch Headlamp |
+| `npm run headlamp:build` | Build the Headlamp plugin |
+
+Temporary `prototype:*` aliases remain available while existing local workflows migrate to the shorter command names.

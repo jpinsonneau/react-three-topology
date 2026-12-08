@@ -1,9 +1,9 @@
 import React from 'react';
 import { registerRoute, registerSidebarEntry } from '@kinvolk/headlamp-plugin/lib';
 import { useTheme } from '@mui/material/styles';
-import { App } from '../../prototype/src/App';
-import { configureKubernetesEndpoints } from '../../prototype/src/kubernetes';
-import '../../prototype/src/styles.css';
+import { App } from '../../app/src/ui/App';
+import { configureKubernetesEndpoints } from '../../app/src/adapters/kubernetes';
+import '../../app/src/styles.css';
 
 const hostConfig = globalThis as {
   __KUBERNETES_TOPOLOGY_PROMETHEUS__?: string;
