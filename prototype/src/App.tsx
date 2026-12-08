@@ -1,10 +1,10 @@
 import {
   ChevronsUpDown, Cpu,
-  Activity, ArrowDownUp, ArrowRight, Box, Boxes, CircleHelp, Crosshair, Gauge,
+  Activity, ArrowDownUp, ArrowRight, Box, Boxes, CircleHelp, Clock3, Crosshair, Gauge,
   Check, ChevronDown, ChevronUp, Eye, EyeOff, Layers3, MemoryStick, Network, Pause, PersonStanding, Play, RefreshCw, Search, Server, Settings2, ShieldCheck, Square, TriangleAlert, X,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
-import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Children, createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Scene } from './Scene';
 import { NodeFloorBrowser } from './NodeFloorBrowser';
@@ -118,6 +118,88 @@ function MetricCard({ icon: Icon, iconClassName, label, value, detail, active, o
   );
 }
 
+function MetricCategory({ id, label, collapsed, onToggle, children }: { id: string; label: string; collapsed: boolean; onToggle: () => void; children: ReactNode }) {
+  const cards = Children.toArray(children);
+  if (cards.length === 0) return null;
+  return <section className={`metric-category${collapsed ? ' metric-category-collapsed' : ''}`} aria-labelledby={`metric-category-${id}`}>
+    <button className="metric-category-heading" type="button" aria-expanded={!collapsed} onClick={onToggle}>
+      <span id={`metric-category-${id}`}>{label}</span>{collapsed ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
+    </button>
+    {!collapsed && <div className="metric-category-cards">{cards}</div>}
+  </section>;
+}
+
+function InsightSection({ title, children }: { title: string; children: ReactNode }) {
+  const rows = Children.toArray(children);
+  if (!rows.length) return null;
+  return <section className="insight-section"><h3>{title}</h3><div className="health-insight-grid">{rows}</div></section>;
+}
+
+function ClusterHealthInsights({ health }: { health: NonNullable<Topology['health']> }) {
+  const hasDetails = health.recentWarnings.length > 0 || health.storage.total > 0 || health.disruptionBudgets.total > 0 || health.scheduling.unschedulableNodes > 0 || health.cronJobs.total > 0 || health.security.serviceAccounts > 0 || health.securityRisks.privilegedPods > 0 || health.efficiency.overProvisionedPods > 0 || health.lifecycle;
+  if (!hasDetails) return null;
+  return <section className="health-insights" aria-label="Platform insights">
+    <div className="health-insight-sections">
+      <InsightSection title="Reliability">
+        {health.slo && <span><strong>SLOs</strong>{health.slo.healthy}/{health.slo.services} healthy · {health.slo.errorBudgetRemaining?.toFixed(1) ?? '—'}% budget remaining</span>}
+        {health.dependencies && <span><strong>Dependencies</strong>{health.dependencies.services} services · {health.dependencies.unhealthy} unhealthy · {health.dependencies.critical} critical</span>}
+        {health.disruptionBudgets.total > 0 && <span><strong>Resilience</strong>{health.disruptionBudgets.atRisk} of {health.disruptionBudgets.total} disruption budgets at risk</span>}
+        {health.changes && <span><strong>Recent changes</strong>{health.changes.recentDeployments} deployments · {health.changes.scalingEvents} scaling events</span>}
+      </InsightSection>
+      <InsightSection title="Capacity & efficiency">
+        <span><strong>Scheduling</strong>{health.scheduling.unschedulableNodes} unschedulable nodes · {health.scheduling.zones} zones · {health.scheduling.regions} regions</span>
+        {health.storage.total > 0 && <span><strong>Storage</strong>{health.storage.bound} bound · {health.storage.pending} pending · {health.storage.failed} failed</span>}
+        {health.storageDetails && <span><strong>Storage usage</strong>{health.storageDetails.usedBytes == null || health.storageDetails.capacityBytes == null ? 'Unavailable' : `${formatBytes(health.storageDetails.usedBytes)} / ${formatBytes(health.storageDetails.capacityBytes)}`} · backup {health.storageDetails.backupAgeHours ?? '—'}h old</span>}
+        {health.cost && <span><strong>Cost efficiency</strong>{health.cost.hourlyTotal == null ? 'Unavailable' : `$${health.cost.hourlyTotal.toFixed(2)}/h`} · {health.cost.idleWorkloads} idle workloads</span>}
+        {health.efficiency.overProvisionedPods > 0 && <span><strong>Efficiency</strong>{health.efficiency.overProvisionedPods} running pods have no resource requests</span>}
+      </InsightSection>
+      <InsightSection title="Security & compliance">
+        {health.policies.total > 0 && <span><strong>Network policies</strong>{health.policies.protectedNamespaces}/{health.policies.namespaces} namespaces covered · {health.policies.defaultDenyNamespaces ?? 0} default-deny · {health.policies.unusedPolicies ?? 0} unused</span>}
+        {health.security.serviceAccounts > 0 && <span><strong>RBAC</strong>{health.security.roleBindings} namespaced bindings · {health.security.clusterRoleBindings} cluster bindings</span>}
+        {(health.securityRisks.privilegedPods > 0 || health.securityRisks.hostNetworkPods > 0 || health.securityRisks.rootContainers > 0) && <span><strong>Security risks</strong>{health.securityRisks.privilegedPods} privileged · {health.securityRisks.hostNetworkPods} host-network · {health.securityRisks.rootContainers} root containers</span>}
+        {health.vulnerabilities && <span><strong>Image posture</strong>{health.vulnerabilities.critical} critical · {health.vulnerabilities.high} high · {health.vulnerabilities.imagesScanned} scanned</span>}
+      </InsightSection>
+      <InsightSection title="Platform">
+        {health.lifecycle && <span><strong>Cluster lifecycle</strong>{health.lifecycle.kubernetesVersion ?? 'Version unavailable'}</span>}
+        {health.cronJobs.total > 0 && <span><strong>CronJobs</strong>{health.cronJobs.total} configured · {health.cronJobs.missedOrFailed} failed</span>}
+        {health.fleet && <span><strong>Fleet</strong>{health.fleet.clusters} clusters · {health.fleet.versionDrift} version drift · {health.fleet.policyDrift} policy drift</span>}
+        {health.routes.total > 0 && <span><strong>Routes</strong>{health.routes.admitted} admitted · {health.routes.tls} TLS protected · {health.routes.rejected} rejected</span>}
+      </InsightSection>
+      <InsightSection title="Observability">
+        {health.traces && <span><strong>Tracing</strong>{health.traces.services} services · {formatCompactNumber(health.traces.spansPerSecond ?? 0)} spans/s · {health.traces.slowSpans} slow</span>}
+        {health.freshness && <span><strong>Data freshness</strong>{Object.entries(health.freshness).filter(([, value]) => value).map(([source, value]) => `${source} ${Math.max(0, Math.round((Date.now() - new Date(value as string).getTime()) / 1000))}s`).join(' · ')}</span>}
+      </InsightSection>
+    </div>
+    {health.recentWarnings.length > 0 && <ul className="health-warning-list">{health.recentWarnings.slice(-5).reverse().map((warning, index) => <li key={`${warning.name ?? 'event'}-${index}`}><TriangleAlert size={13} /><span><strong>{warning.reason ?? 'Warning'}</strong>{warning.message ?? 'Kubernetes warning event'}<small>{warning.namespace ? `${warning.namespace}/` : ''}{warning.name ?? ''}{warning.lastTimestamp ? ` · ${new Date(warning.lastTimestamp).toLocaleString()}` : ''}</small></span></li>)}</ul>}
+  </section>;
+}
+
+function OperationsInsights({ health, onSelect, onHover }: { health: NonNullable<Topology['health']>; onSelect: (id: string) => void; onHover: (id: string, over: boolean) => void }) {
+  const row = (id: string, content: ReactNode, warning = false, key = id) => <button key={`${key}-${warning ? 'warning' : 'item'}`} type="button" className={`operation-row${warning ? ' operation-warning' : ''}`} onClick={() => onSelect(id)} onPointerEnter={() => onHover(id, true)} onPointerLeave={() => onHover(id, false)} onFocus={() => onHover(id, true)} onBlur={() => onHover(id, false)}>{content}</button>;
+  return <section className="operations-insights" aria-label="Operations details">
+    <section><h3>Workloads needing attention</h3>
+      {health.workloads.filter(workload => !workload.healthy || (workload.restarts ?? 0) > 0).slice(0, 12).map(workload => row(workload.id, <><strong>{workload.name}</strong><span>{workload.namespace} · {workload.kind}</span><small>{workload.unavailable ?? 0} unavailable · {workload.restarts ?? 0} restarts</small></>))}
+      {health.workloads.every(workload => workload.healthy && !(workload.restarts ?? 0)) && <p className="panel-empty">No unhealthy workloads detected.</p>}
+    </section>
+    <section><h3>Services and dependencies</h3>
+      {(health.servicesDetail ?? []).slice(0, 12).map(service => row(service.namespace ?? '', <><strong>{service.name}</strong><span>{service.namespace ?? 'cluster'} · {service.type ?? 'Service'}</span><small>{service.readyEndpoints ?? 0}/{service.desiredEndpoints ?? 0} endpoints{service.route ? ` · ${service.route}` : ''}</small></>, false, `service-${service.namespace ?? 'cluster'}-${service.name}`))}
+      {(health.dependencyDetail ?? []).slice(0, 12).map((dependency, index) => row(dependency.source, <><strong>{dependency.source} → {dependency.destination}</strong><span>{dependency.critical ? 'Critical dependency' : 'Dependency'}</span><small>{dependency.healthy === false ? 'Unhealthy' : 'Healthy'}</small></>, dependency.healthy === false, `dependency-${dependency.source}-${dependency.destination}-${index}`))}
+    </section>
+    <section><h3>Policy coverage</h3>
+      {(health.policies.details ?? []).slice(0, 16).map(policy => row(policy.namespace, <><strong>{policy.name}</strong><span>{policy.namespace} · {policy.selectedPods} selected pods</span><small>{policy.defaultDenyIngress ? 'Default-deny ingress' : `${policy.ingressRules} ingress rules`} · {policy.defaultDenyEgress ? 'default-deny egress' : `${policy.egressRules} egress rules`}</small></>, false, `policy-${policy.namespace}-${policy.name}`))}
+    </section>
+    <section><h3>Recent incidents</h3>
+      {health.recentWarnings.slice(-12).reverse().map((warning, index) => row(warning.namespace ?? '', <><strong>{warning.reason ?? 'Warning'}</strong><span>{warning.message ?? 'Kubernetes warning event'}</span><small>{warning.namespace ? `${warning.namespace}/` : ''}{warning.name ?? ''}</small></>, true, `warning-${warning.namespace ?? 'cluster'}-${warning.name ?? 'event'}-${index}`))}
+      {health.recentWarnings.length === 0 && <p className="panel-empty">No recent warning events.</p>}
+    </section>
+  </section>;
+}
+
+function operationItemCount(health: NonNullable<Topology['health']>) {
+  const workloads = health.workloads.filter(workload => !workload.healthy || (workload.restarts ?? 0) > 0).length;
+  return workloads + (health.servicesDetail?.length ?? 0) + (health.dependencyDetail?.length ?? 0) + (health.policies.details?.length ?? 0) + health.recentWarnings.length;
+}
+
 function ChildrenModeControls({ options, value, onChange }: {
   options: { id: string; name: string }[]; value: string; onChange: (value: string) => void;
 }) {
@@ -220,7 +302,16 @@ function FlowEndpoint({ flow, side, resources, onPod }: {
 function FlowDetails({ flow, close, resources, onPod }: {
   flow: TrafficFlow; close: () => void; resources: boolean; onPod: (id: string) => void;
 }) {
-  const { flowDirection } = useContext(SnapshotContext);
+  const { flowDirection, endpoint, health } = useContext(SnapshotContext);
+  const sourcePeer = endpoint(flow.source);
+  const destinationPeer = endpoint(flow.destination);
+  const policyDetails = health?.policies.details ?? [];
+  const sourcePolicies = sourcePeer.kind === 'workload' ? policyDetails.filter(policy => policy.namespace === sourcePeer.namespace) : [];
+  const destinationPolicies = destinationPeer.kind === 'workload' ? policyDetails.filter(policy => policy.namespace === destinationPeer.namespace) : [];
+  const candidatePolicyBlocks = flow.drops > 0 ? [
+    ...(flowDirection(flow) !== 'ingress' ? sourcePolicies.filter(policy => policy.defaultDenyEgress).map(policy => `${policy.namespace}/${policy.name} egress`) : []),
+    ...(flowDirection(flow) !== 'egress' ? destinationPolicies.filter(policy => policy.defaultDenyIngress).map(policy => `${policy.namespace}/${policy.name} ingress`) : []),
+  ] : [];
   return (
     <section className="inspector" aria-labelledby="flow-details-title">
       <div className="section-heading">
@@ -233,6 +324,7 @@ function FlowDetails({ flow, close, resources, onPod }: {
         <FlowEndpoint flow={flow} side="destination" resources={resources} onPod={onPod} />
         <div><dt>Rate</dt><dd>{formatRate(flow.mbps)}</dd></div>
         <div><dt>Packet drops</dt><dd>{formatPacketsPerSecond(flow.drops)}{flow.cause && <small className="issue-text">{flow.cause}</small>}</dd></div>
+        {flow.drops > 0 && policyDetails.length > 0 && <div><dt>Policy correlation</dt><dd>{candidatePolicyBlocks.length > 0 ? `Possible block: ${candidatePolicyBlocks.join(', ')}` : 'No matching default-deny policy identified'}<small>Correlation based on namespace policy scope; verify rule selectors.</small></dd></div>}
         {(flow.rttMs !== null || !flow.dns) && <div><dt>TCP RTT p95</dt><dd>{flow.rttMs === null ? 'Unavailable' : formatMilliseconds(flow.rttMs)}<small>{flow.rttSamples.toLocaleString()} samples</small></dd></div>}
         {flow.dns && <>
           {flow.dns.name && <div><dt>DNS name</dt><dd>{flow.dns.name}</dd></div>}
@@ -267,8 +359,9 @@ function OwnerDetails({ id, close, onPod, onFilter, filtered, hasFilters, filter
   onFilter: (option: FilterOption) => void; filtered: boolean; podPage: number; pageSize: number; onPodPage: (page: number) => void;
   onPodHover: (id: string, over: boolean) => void; hasFilters?: boolean; filteredPodIds?: Set<string>;
   query: string; onQueryChange: (query: string) => void; sort: ListSort; onSortChange: (sort: ListSort) => void }) {
-  const { ownerById, nodeById, placementsFor, podsForOwner } = useContext(SnapshotContext);
+  const { ownerById, nodeById, placementsFor, podsForOwner, health } = useContext(SnapshotContext);
   const owner = ownerById.get(id)!;
+  const ownerHealth = health?.workloads.find(workload => workload.id === id);
   const locations = placementsFor(id);
   const pods = filterAndSort(podsForOwner(id).filter(pod => !filteredPodIds || filteredPodIds.has(pod.id)), query, sort,
     pod => pod.name, pod => `${pod.name} ${pod.node} ${pod.namespace} ${pod.ip}`, pod => ({ node: pod.node }));
@@ -285,7 +378,13 @@ function OwnerDetails({ id, close, onPod, onFilter, filtered, hasFilters, filter
           disabled={filtered} title={filtered ? 'Already filtered to this owner' : 'Filter to this owner'}>{owner.name}</button></dd></div>
         <div><dt>Namespace</dt><dd><button className="endpoint-button" type="button" onClick={() => onFilter({ kind: 'namespace', id: owner.namespace, name: owner.namespace, detail: '' })}>{owner.namespace}</button></dd></div>
         <div><dt>Kind</dt><dd><button className="endpoint-button" type="button" onClick={() => onFilter(ownerKindOption(owner.kind))}>{owner.kind}</button></dd></div>
+        {owner.image && <div><dt>Image</dt><dd>{owner.image}</dd></div>}
+        {owner.version && <div><dt>Version</dt><dd>{owner.version}</dd></div>}
+        {owner.rolloutAgeMs != null && <div><dt>Rollout age</dt><dd>{Math.round(owner.rolloutAgeMs / 3_600_000)}h</dd></div>}
         <div><dt>Pods</dt><dd>{pods.length}</dd></div>
+        {ownerHealth && <><div><dt>Status</dt><dd>{ownerHealth.healthy ? 'Healthy' : 'Needs attention'}</dd></div>
+          <div><dt>Replicas</dt><dd>{ownerHealth.available ?? ownerHealth.ready ?? 0}/{ownerHealth.desired ?? '—'}</dd></div>
+          {ownerHealth.restarts != null && ownerHealth.restarts > 0 && <div><dt>Restarts</dt><dd>{formatCompactNumber(ownerHealth.restarts)}</dd></div>}</>}
       </dl>
       <ListControls query={query} onQueryChange={onQueryChange} sort={sort} onSortChange={onSortChange}
         sortOptions={[{ id: 'name', name: 'Name A–Z' }, { id: 'name-desc', name: 'Name Z–A' }, { id: 'node', name: 'Node' }]}
@@ -326,10 +425,14 @@ function NamespaceDetails({ name, close, onOwnerFilter, onPodFilter, onFilter, f
   onFilter: () => void; filtered: boolean; page: number; pageSize: number; onPage: (page: number) => void; onHover: (id: string, over: boolean) => void;
   content?: 'all' | 'owners' | 'resources'; modeControls?: ReactNode; hasFilters?: boolean; filteredOwnerIds?: Set<string>; filteredPodIds?: Set<string>;
   query: string; onQueryChange: (query: string) => void; sort: ListSort; onSortChange: (sort: ListSort) => void }) {
-  const { namespaceByName, ownersFor, podsForOwner, podsForNamespace, directPodsForNamespace } = useContext(SnapshotContext);
+  const { namespaceByName, ownersFor, podsForOwner, podsForNamespace, directPodsForNamespace, health } = useContext(SnapshotContext);
   const namespace = namespaceByName.get(name);
   const owners = ownersFor(name).filter(owner => !filteredOwnerIds || filteredOwnerIds.has(owner.id));
   const directPods = directPodsForNamespace(name).filter(pod => !filteredPodIds || filteredPodIds.has(pod.id));
+  const namespaceWorkloads = health?.workloads.filter(workload => workload.namespace === name) ?? [];
+  const namespaceRestarts = namespaceWorkloads.reduce((total, workload) => total + (workload.restarts ?? 0), 0) + podsForNamespace(name).reduce((total, pod) => total + (pod.health?.restarts ?? 0), 0);
+  const namespaceOoms = namespaceWorkloads.reduce((total, workload) => total + (workload.oomKills ?? 0), 0) + podsForNamespace(name).reduce((total, pod) => total + (pod.health?.oomKills ?? 0), 0);
+  const namespacePending = podsForNamespace(name).filter(pod => pod.health?.ready === false).length;
   const children = content === 'resources' ? podsForNamespace(name).filter(pod => !filteredPodIds || filteredPodIds.has(pod.id)).map(pod => ({ type: 'pod' as const, pod })) :
     [...owners.map(owner => ({ type: 'owner' as const, owner })), ...directPods.map(pod => ({ type: 'pod' as const, pod }))];
   const visibleChildren = filterAndSort(children, query, sort,
@@ -348,6 +451,17 @@ function NamespaceDetails({ name, close, onOwnerFilter, onPodFilter, onFilter, f
         <div><dt>Name</dt><dd><button className="inspector-title-button" type="button" onClick={onFilter}
           disabled={filtered} title={filtered ? 'Already filtered to this namespace' : 'Filter to this namespace'}>{name}</button></dd></div>
         <div><dt>Pods</dt><dd>{namespace?.pods ?? 0}</dd></div>
+        {namespaceWorkloads.length > 0 && <div><dt>Workloads</dt><dd>{namespaceWorkloads.filter(workload => workload.healthy).length}/{namespaceWorkloads.length} healthy</dd></div>}
+        {namespaceRestarts > 0 && <div><dt>Restarts</dt><dd>{formatCompactNumber(namespaceRestarts)}</dd></div>}
+        {namespaceOoms > 0 && <div><dt>OOM kills</dt><dd>{formatCompactNumber(namespaceOoms)}</dd></div>}
+        {namespacePending > 0 && <div><dt>Not ready</dt><dd>{namespacePending} pods</dd></div>}
+        {health && <div><dt>Policy</dt><dd>{health.policies.total > 0 ? `${health.policies.details?.filter(policy => policy.namespace === name).length ?? 0} policies` : 'No policy data'}</dd></div>}
+        {health?.policies.details && health.policies.details.filter(policy => policy.namespace === name).length > 0 && <>
+          <div><dt>Policy coverage</dt><dd>{health.policies.details.filter(policy => policy.namespace === name).reduce((sum, policy) => sum + policy.selectedPods, 0)} selected pods</dd></div>
+          <div><dt>Default deny</dt><dd>{health.policies.details.filter(policy => policy.namespace === name).some(policy => policy.defaultDenyIngress) ? 'Ingress' : 'No ingress'} · {health.policies.details.filter(policy => policy.namespace === name).some(policy => policy.defaultDenyEgress) ? 'Egress' : 'No egress'}</dd></div>
+        </>}
+        {health?.servicesDetail && <div><dt>Services</dt><dd>{health.servicesDetail.filter(service => service.namespace === name).length} observed</dd></div>}
+        {health?.dependencyDetail && <div><dt>Dependencies</dt><dd>{health.dependencyDetail.filter(dependency => dependency.source.includes(name) || dependency.destination.includes(name)).length} observed</dd></div>}
       </dl>
       {modeControls}
       <ListControls query={query} onQueryChange={onQueryChange} sort={sort} onSortChange={onSortChange}
@@ -407,6 +521,13 @@ function PodDetails({ pod, close, direction, onDirection, onFilter, showDirectio
         <div><dt>IP address</dt><dd><button className="endpoint-button" type="button" onClick={() => onFilter({ kind: 'ip', id: pod.ip, name: pod.ip, detail: pod.name })}>{pod.ip}</button></dd></div>
         <div><dt>CPU</dt><dd>{formatCpu(pod.cpuCores)}</dd></div>
         <div><dt>Memory</dt><dd>{formatBytes(pod.memoryBytes)}</dd></div>
+        {pod.image && <div><dt>Image</dt><dd>{pod.image}</dd></div>}
+        {pod.qosClass && <div><dt>QoS class</dt><dd>{pod.qosClass}</dd></div>}
+        {pod.security && <div><dt>Security</dt><dd>{[pod.security.privileged && 'Privileged', pod.security.hostNetwork && 'Host network', pod.security.runAsRoot && 'Root'].filter(Boolean).join(' · ') || 'Restricted'}</dd></div>}
+        {pod.health?.ready != null && <div><dt>Status</dt><dd>{pod.health.ready ? 'Ready' : 'Not ready'}</dd></div>}
+        {pod.health?.restarts != null && pod.health.restarts > 0 && <div><dt>Restarts</dt><dd>{formatCompactNumber(pod.health.restarts)}</dd></div>}
+        {pod.health?.oomKills != null && pod.health.oomKills > 0 && <div><dt>OOM kills</dt><dd>{formatCompactNumber(pod.health.oomKills)}</dd></div>}
+        {pod.health?.reason && <div><dt>Last reason</dt><dd>{pod.health.reason}</dd></div>}
         {owner && <div><dt>Owner</dt><dd><button className="endpoint-button" type="button" onClick={() => onFilter(ownerOption(owner))}>{owner.name}</button><small>{owner.kind}</small></dd></div>}
       </dl>
       {showDirection && <div className="metric-controls" role="group" aria-label="Pod traffic direction">
@@ -467,11 +588,13 @@ function RouteDetails({ route, focusedFlow, metric, close, resources, onFlow, on
 export type TopologyAppProps = {
   /** Override the standalone Vite data-source detection for an embedded host. */
   kubernetesAvailable?: boolean;
+  /** Embedded hosts such as Headlamp already provide the application header. */
+  embedded?: boolean;
   initialDataSource?: 'mock' | 'kubernetes';
   initialSourceSettings?: Partial<SourceSettings>;
 };
 
-export function App({ kubernetesAvailable: kubernetesOverride, initialDataSource, initialSourceSettings }: TopologyAppProps = {}) {
+export function App({ kubernetesAvailable: kubernetesOverride, embedded = false, initialDataSource, initialSourceSettings }: TopologyAppProps = {}) {
   const kubernetesAvailable = kubernetesOverride ?? kubernetesDataSourceEnabled();
   const initialSettings: SourceSettings = {
     kubernetes: initialSourceSettings?.kubernetes ?? kubernetesAvailable,
@@ -546,7 +669,7 @@ export function App({ kubernetesAvailable: kubernetesOverride, initialDataSource
 
   return (
     <SnapshotContext.Provider value={snapshot}>
-      <TopologyViewer dataSource={dataSource} capabilities={capabilities} connectionError={connectionError} loading={loading} queryProgress={queryProgress}
+      <TopologyViewer embedded={embedded} dataSource={dataSource} capabilities={capabilities} connectionError={connectionError} loading={loading} queryProgress={queryProgress}
         kubernetesAvailable={kubernetesAvailable} sourceSettings={sourceSettings} onApplyDataSourceSettings={applyDataSourceSettings}
         onRegenerate={() => dataSource === 'mock' ? setSnapshot(generateMockSnapshot()) : void loadCluster()} />
     </SnapshotContext.Provider>
@@ -591,10 +714,23 @@ const sourceQueries = {
     'GET /apis/apps/v1/{deployments,daemonsets,statefulsets,replicasets}',
     'GET /apis/batch/v1/{jobs,cronjobs}',
     'GET /apis/metrics.k8s.io/{version}/{nodes,pods} (when available)',
+    'GET /api/v1/services, /apis/discovery.k8s.io/v1/endpointslices',
+    'GET /api/v1/persistentvolumeclaims, /api/v1/events',
+    'GET /apis/route.openshift.io/v1/routes (when available)',
+    'GET /apis/networking.k8s.io/v1/networkpolicies',
+    'GET /apis/policy/v1/poddisruptionbudgets',
+    'GET /apis/autoscaling/v2/horizontalpodautoscalers',
+    'GET /api/v1/serviceaccounts, /apis/rbac.authorization.k8s.io/v1/{rolebindings,clusterrolebindings}',
+    'GET /apis/security.openshift.io/v1/securitycontextconstraints (when available)',
   ],
   prometheus: [
     'GET /api/v1/label/__name__/values (capability discovery)',
-    'GET /api/v1/query (NetObserv traffic, drops, RTT, DNS, external metrics)',
+    'GET /api/v1/query (container and node CPU/memory usage)',
+    'GET /api/v1/query (pod restarts and OOM events)',
+    'GET /api/v1/query (node load, filesystem and pressure signals)',
+    'GET /api/v1/query (CoreDNS request/error rates)',
+    'GET /api/v1/query (Kubernetes API request rate, errors and p95 latency)',
+    'GET /api/v1/query (NetObserv traffic, drops, RTT, DNS and external metrics)',
   ],
   loki: [
     'GET /loki/api/v1/query_range?query={service_name="netobserv-flowcollector"}',
@@ -656,7 +792,8 @@ function DataSourceSettings({ open, onClose, dataSource, sourceSettings, kuberne
   </div>;
 }
 
-function TopologyViewer({ onRegenerate, dataSource, capabilities, connectionError, loading, queryProgress, kubernetesAvailable, sourceSettings, onApplyDataSourceSettings }: {
+function TopologyViewer({ embedded = false, onRegenerate, dataSource, capabilities, connectionError, loading, queryProgress, kubernetesAvailable, sourceSettings, onApplyDataSourceSettings }: {
+  embedded?: boolean;
   onRegenerate: () => void; dataSource: DataSourceKind; capabilities?: KubernetesCapabilities; connectionError?: string; loading: boolean; queryProgress: QueryProgress[];
   kubernetesAvailable: boolean; sourceSettings: SourceSettings; onApplyDataSourceSettings: (dataSource: DataSourceKind, sourceSettings: SourceSettings) => void;
 }) {
@@ -688,7 +825,13 @@ function TopologyViewer({ onRegenerate, dataSource, capabilities, connectionErro
   const [showDebugStats, setShowDebugStats] = useState(false);
   const [showDataSourceSettings, setShowDataSourceSettings] = useState(false);
   const [summaryCollapsed, setSummaryCollapsed] = useState(false);
+  const [collapsedMetricCategories, setCollapsedMetricCategories] = useState<Record<string, boolean>>({ resources: true, application: true, security: true, network: true });
+  const toggleMetricCategory = (id: string) => setCollapsedMetricCategories(current => {
+    const nextOpen = Boolean(current[id]);
+    return { resources: true, health: true, application: true, security: true, network: true, [id]: !nextOpen };
+  });
   const [refreshInterval, setRefreshInterval] = useState(0);
+  const [timeRange, setTimeRange] = useState('5m');
   const [cameraMode, setCameraMode] = useState<'overview' | 'first-person'>('overview');
   const [metric, setMetric] = useState<Metric>('traffic');
   const [filters, setFilters] = useState<FilterOption[]>([]);
@@ -697,6 +840,7 @@ function TopologyViewer({ onRegenerate, dataSource, capabilities, connectionErro
   const [trafficFilter, setTrafficFilter] = useState<TrafficFilter>(() => defaultTrafficFilter('traffic'));
   const [flowQuery, setFlowQuery] = useState('');
   const [flowSort, setFlowSort] = useState<ListSort>('count-desc');
+  const [panelTab, setPanelTab] = useState<'traffic' | 'insights' | 'operations'>('traffic');
   const [flowLimit, setFlowLimit] = useState(pageSize);
   const [viewportFlowLimit, setViewportFlowLimit] = useState(pageSize);
   const [running, setRunning] = useState(() => !window.matchMedia('(prefers-reduced-motion: reduce)').matches);
@@ -711,6 +855,7 @@ function TopologyViewer({ onRegenerate, dataSource, capabilities, connectionErro
   const [browsedGroupId, setBrowsedGroupId] = useState<string>();
   const [browserFocus, setBrowserFocus] = useState<{ id: string; revision: number }>();
   const [hoveredBrowserRow, setHoveredBrowserRow] = useState<{ browserId: string; rowId: string }>();
+  const [hoveredOperationId, setHoveredOperationId] = useState<string>();
   const [nodeNamespaceQuery, setNodeNamespaceQuery] = useState('');
   const [nodeNamespaceSort, setNodeNamespaceSort] = useState<ListSort>('count-desc');
   const [nodeChildQuery, setNodeChildQuery] = useState('');
@@ -812,6 +957,7 @@ function TopologyViewer({ onRegenerate, dataSource, capabilities, connectionErro
     const result = new Set<string>();
     if (selectedPod?.ownerId) result.add(selectedPod.ownerId);
     if (selection?.type === 'owner') result.add(selection.id);
+    if (hoveredOperationId && ownerById.has(hoveredOperationId)) result.add(hoveredOperationId);
     if (focusedFlow) {
       for (const id of [focusedFlow.source, focusedFlow.destination]) {
         const peer = endpoint(id);
@@ -819,7 +965,7 @@ function TopologyViewer({ onRegenerate, dataSource, capabilities, connectionErro
       }
     }
     return result;
-  }, [selection, focusedFlow, selectedPod, endpoint]);
+  }, [selection, focusedFlow, selectedPod, endpoint, hoveredOperationId, ownerById]);
   const map = useMemo(() => buildMap(snapshot, layout, mapNamespace, visibleFlows, activeOwners, {
     showIdlePeers: !dnsMode && !tlsMode && !filters.length && trafficScope === 'all' && trafficFilter === 'all', floorPage: activeFloorPage, selectedPod, focusedFlow, metric: mapMetric,
     inventory, grouping, namespaceChildPage: namespaceChildPage ?? undefined,
@@ -889,6 +1035,7 @@ function TopologyViewer({ onRegenerate, dataSource, capabilities, connectionErro
   const namespacePage = selectedNamespaceName && (namespaceChildrenMode === 'all' ? namespaceNestedPage : namespaceChildPage)?.namespace === selectedNamespaceName
     ? (namespaceChildrenMode === 'all' ? namespaceNestedPage!.index : namespaceChildPage!.index) : 0;
   const hoveredNamespaceOwnerId = selectedNamespaceName && hoveredBrowserRow?.browserId === selectedNamespaceName ? hoveredBrowserRow.rowId : undefined;
+  const hoveredOperationNamespace = hoveredOperationId ? (ownerById.get(hoveredOperationId)?.namespace ?? (namespaceByName.has(hoveredOperationId) ? hoveredOperationId : undefined)) : undefined;
   const nodeChildren = useMemo(() => {
     if (!browsingNode) return [];
     const mode = nodeChildrenMode === 'all' ? nodeBrowserMode : nodeChildrenMode;
@@ -951,6 +1098,12 @@ function TopologyViewer({ onRegenerate, dataSource, capabilities, connectionErro
       memoryCount: total.memoryCount + (node.memoryBytes == null ? 0 : 1),
     }), { cpuCores: 0, memoryBytes: 0, cpuCount: 0, memoryCount: 0 });
   }, [snapshot.nodes, snapshot.pods, inventory]);
+  const health = snapshot.health;
+  const healthyWorkloads = health ? health.workloads.filter(workload => workload.healthy).length : 0;
+  const attentionItems = health ? health.unhealthyWorkloads + health.restartingPods + health.oomPods + health.storage.failed + health.services.withoutReadyEndpoints : 0;
+  const apiServer = health?.controlPlane;
+  const hasApiServerMetrics = Boolean(apiServer && [apiServer.apiRequestRate, apiServer.apiErrorRate, apiServer.apiLatencyMs]
+    .some(value => value != null && Number.isFinite(value)));
   const ingress = cardFlows.reduce((total, flow) => total + (flowDirection(flow) === 'ingress' ? flow.mbps : 0), 0);
   const egress = cardFlows.reduce((total, flow) => total + (flowDirection(flow) === 'egress' ? flow.mbps : 0), 0);
   const hasObservedTraffic = cardFlows.length > 0;
@@ -962,7 +1115,7 @@ function TopologyViewer({ onRegenerate, dataSource, capabilities, connectionErro
   const emptyNamespaces = layout === 'namespaces'
     ? map.sites.filter(site => site.namespace && namespaceByName.get(site.namespace)?.pods === 0).length : 0;
   const { unit: inventoryUnit, icon: InventoryIcon } = layouts.find(scope => scope.id === layout)!;
-  const summaryCardCount = 1 + Number(resourceUsage.cpuCount > 0) + Number(resourceUsage.memoryCount > 0) + Number(hasObservedTraffic) + Number(hasExternalTraffic) + Number(hasObservedTraffic) + Number(measuredFlows > 0) + Number(dnsSummary.count > 0) + Number(hasTlsObservations);
+  const summaryCardCount = 1 + Number(resourceUsage.cpuCount > 0) + Number(resourceUsage.memoryCount > 0) + Number(Boolean(health?.workloads.length)) + Number(Boolean(health && attentionItems > 0)) + Number(Boolean(health?.services.total)) + Number(Boolean(health?.storage.total)) + Number(Boolean(health?.policies.total)) + Number(Boolean(health?.operators?.total)) + Number(Boolean(health?.disruptionBudgets.total)) + Number(Boolean(health?.warningEvents)) + Number(Boolean(health?.dns)) + Number(hasApiServerMetrics) + Number(Boolean(health?.security.serviceAccounts)) + Number(Boolean(health?.imagePullFailures)) + Number(hasObservedTraffic) + Number(hasExternalTraffic) + Number(hasObservedTraffic) + Number(measuredFlows > 0) + Number(dnsSummary.count > 0) + Number(hasTlsObservations);
 
   const groupId = browsedGroup?.id;
   const nodeId = browsingNode?.id;
@@ -1133,6 +1286,18 @@ function TopologyViewer({ onRegenerate, dataSource, capabilities, connectionErro
     setCameraResetTargetId(undefined);
     setSearchRevision(value => value + 1);
     setViewRevision(value => value + 1);
+  }
+
+  function selectOperationItem(id: string) {
+    setHoveredOperationId(undefined);
+    const owner = ownerById.get(id) ?? snapshot.owners.find(candidate => candidate.name === id);
+    if (owner) { selectOwner(owner.id); return; }
+    if (namespaceByName.has(id)) browseNamespace(id);
+  }
+  function hoverOperationItem(id: string, over: boolean) {
+    const owner = ownerById.get(id) ?? snapshot.owners.find(candidate => candidate.name === id);
+    const target = owner?.id ?? id;
+    setHoveredOperationId(current => over ? target : current === target ? undefined : current);
   }
 
   function resetLocalListState() {
@@ -1314,15 +1479,21 @@ function TopologyViewer({ onRegenerate, dataSource, capabilities, connectionErro
 
   return (
     <>
-      <header className="topbar">
+      <header className={`topbar${embedded ? ' topbar-embedded' : ''}`}>
         <div className="topbar-content">
-          <div className="brand"><span className="brand-icon"><Network size={20} /></span> Cluster Topology</div>
+          {!embedded && <div className="brand"><span className="brand-icon"><Network size={20} /></span> Cluster Topology</div>}
           <div className="refresh-controls">
             <button className="dataset" type="button" onClick={regenerate}
               title={dataSource === 'mock' ? 'Generate a new mock snapshot' : connectionError ??
                 `Refresh Kubernetes inventory${capabilities?.metricsApi ? ` · metrics.k8s.io/${capabilities.metricsApiVersion}` : ' · metrics API unavailable'}${capabilities?.prometheusApi ? ` · Prometheus${capabilities.netobserv ? ' · NetObserv' : ''}` : ''}`}>
               <RefreshCw size={13} aria-hidden="true" /> {dataSourceLabel(dataSource)}
             </button>
+            {refreshInterval === 0 ? <label className="refresh-rate time-range-control">
+              <Clock3 size={13} aria-hidden="true" /><span>Window</span>
+              <select aria-label="Global time range" value={timeRange} onChange={event => { setTimeRange(event.target.value); if (dataSource !== 'mock') onRegenerate(); }}>
+                <option value="live">Live</option><option value="5m">5 min</option><option value="15m">15 min</option><option value="1h">1 hour</option><option value="6h">6 hours</option><option value="24h">24 hours</option>
+              </select>
+            </label> : <span className="auto-refresh-status" title="Automatic refresh is active; the query window is managed by the refresh cycle"><RefreshCw size={12} aria-hidden="true" /> Auto {refreshInterval < 60_000 ? `${refreshInterval / 1000}s` : refreshInterval < 3_600_000 ? `${refreshInterval / 60_000}m` : `${refreshInterval / 3_600_000}h`}</span>}
             <label className="refresh-rate">
               <span>Refresh</span>
               <select aria-label="Automatic data refresh" value={refreshInterval} disabled={dataSource === 'mock'} onChange={event => setRefreshInterval(Number(event.target.value))}>
@@ -1334,6 +1505,7 @@ function TopologyViewer({ onRegenerate, dataSource, capabilities, connectionErro
                 <option value={900_000}>15m</option>
               </select>
             </label>
+            {loading && dataSource !== 'mock' && <span className="refreshing-status" role="status"><RefreshCw size={11} /> Refreshing…</span>}
             <button className="dataset settings-button" type="button" aria-label="Open data source settings" title="Configure data sources and inspect queries" onClick={() => setShowDataSourceSettings(true)}>
               <Settings2 size={14} aria-hidden="true" /> <span>Sources</span>
             </button>
@@ -1347,8 +1519,6 @@ function TopologyViewer({ onRegenerate, dataSource, capabilities, connectionErro
 
       {connectionError && <div className="data-source-error" role="alert">{connectionError}. Showing the last available snapshot.</div>}
 
-      {loading && dataSource === 'kubernetes' && <QueryLoadingOverlay queries={queryProgress} />}
-
       <main>
         <div className="workspace">
           <section className={`summary-block${summaryCardCount <= 5 ? ' summary-block-compact' : ''}`} aria-label="Cluster and traffic summary">
@@ -1356,16 +1526,26 @@ function TopologyViewer({ onRegenerate, dataSource, capabilities, connectionErro
             <span>Metrics</span>{summaryCollapsed ? <ChevronDown size={15} /> : <ChevronUp size={15} />}
           </button>
           <div className={`summary${summaryCollapsed ? ' summary-collapsed' : ''}`}>
+            <div className="inventory-primary">
             <button className="stat inventory-reset" type="button" onClick={resetInventoryView}
               title="Reset filters and return to the full cluster view">
               <span className="stat-icon"><InventoryIcon size={19} /></span><span className="stat-content">
               <span>{inventory ? 'Visible inventory' : 'Cluster inventory'}</span>
-              <strong>{`${inventoryCount} ${inventoryUnit}${inventoryCount === 1 ? '' : 's'}`}</strong>
+              <span className="inventory-stat-grid">
+                <span><strong>{snapshot.nodes.length}</strong><small>Nodes</small></span>
+                <span><strong>{snapshot.namespaces.length}</strong><small>Namespaces</small></span>
+                <span><strong>{snapshot.owners.length}</strong><small>Owners</small></span>
+                <span><strong>{snapshot.pods.length}</strong><small>Pods</small></span>
+                <span><strong>{health?.services.total ?? '—'}</strong><small>Services</small></span>
+                <span><strong>{health?.storage.total ? `${health.storage.bound}/${health.storage.total}` : '—'}</strong><small>Storage bound</small></span>
+              </span>
               {resources && <small>{`${ipCount} ${ipCount === 1 ? 'IP address' : 'IP addresses'}`}</small>}
-              {layout === 'namespaces' && emptyNamespaces > 0 && <small>{emptyNamespaces} empty</small>}
-              <small className="stat-placeholder" aria-hidden="true">&nbsp;</small>
+              {health && <small>{health.unhealthyWorkloads + health.restartingPods} attention items</small>}
               </span>
             </button>
+            </div>
+            <div className="metric-categories">
+            {(resourceUsage.cpuCount > 0 || resourceUsage.memoryCount > 0 || Boolean(health?.efficiency.podsWithRequests)) && <MetricCategory id="resources" label="Resources" collapsed={Boolean(collapsedMetricCategories.resources)} onToggle={() => toggleMetricCategory('resources')}>
             {resourceUsage.cpuCount > 0 && <MetricCard icon={Cpu} iconClassName="latency-icon" label="CPU usage"
               value={resourceUsage.cpuCount ? formatCpu(resourceUsage.cpuCores) : 'Unavailable'}
               detail={resourceUsage.cpuCount ? `${resourceUsage.cpuCount} resources measured` : 'No CPU usage metrics available'}
@@ -1374,6 +1554,76 @@ function TopologyViewer({ onRegenerate, dataSource, capabilities, connectionErro
               value={resourceUsage.memoryCount ? formatBytes(resourceUsage.memoryBytes) : 'Unavailable'}
               detail={resourceUsage.memoryCount ? `${resourceUsage.memoryCount} resources measured` : 'No memory usage metrics available'}
               title="Current memory usage from metrics.k8s.io or Prometheus" onClick={() => {}} />}
+            {health && health.efficiency.podsWithRequests > 0 && <MetricCard icon={Cpu} iconClassName="latency-icon" label="Resource efficiency"
+              value={`${health.efficiency.podsWithRequests}/${health.podCount}`} detail={`${health.efficiency.overProvisionedPods} running without requests`}
+              title="Workloads with declared resource requests" onClick={() => {}} />}
+            {health?.storage.total ? <MetricCard icon={Server} iconClassName="storage-icon" label="Storage"
+              value={`${health.storage.bound}/${health.storage.total} bound`} detail={health.storage.failed ? `${health.storage.failed} failed · ${health.storage.pending} pending` : `${health.storage.pending} pending`}
+              title="Persistent volume claim health" onClick={() => {}} /> : null}
+            </MetricCategory>}
+            <MetricCategory id="health" label="Cluster health" collapsed={Boolean(collapsedMetricCategories.health)} onToggle={() => toggleMetricCategory('health')}>
+            {health && <MetricCard icon={Check} iconClassName="healthy-icon" label="Pod readiness"
+              value={`${Math.max(0, health.podCount - health.notReadyPods)}/${health.podCount}`} detail={`${health.notReadyPods} not ready · ${health.application.pendingPods} pending`}
+              title="Ready, pending and failed pod health" onClick={() => {}} />}
+            {health?.workloads.length ? <MetricCard icon={Check} iconClassName="healthy-icon" label="Workload health"
+              value={`${healthyWorkloads}/${health.workloads.length}`} detail={health.unhealthyWorkloads ? `${health.unhealthyWorkloads} need attention` : `${health.jobs.total} jobs · ${health.autoscaling.total} HPA`}
+              title="Ready and available workload replicas" onClick={() => {}} /> : null}
+            {health && attentionItems > 0 && <MetricCard icon={TriangleAlert} iconClassName="drop-icon" label="Attention"
+              value={formatCompactNumber(attentionItems)} detail={`${health.restartingPods} restarting · ${health.oomPods} OOM · ${health.services.withoutReadyEndpoints} services without endpoints`}
+              title="Workloads, services and storage requiring attention" onClick={() => {}} />}
+            {health && (health.restartingPods > 0 || health.oomPods > 0) && <MetricCard icon={TriangleAlert} iconClassName="drop-icon" label="Pod restarts"
+              value={formatCompactNumber(health.restartingPods)} detail={`${health.oomPods} pods with OOM kills`}
+              title="Pods with restarts and OOM kills" onClick={() => {}} />}
+            </MetricCategory>
+            <MetricCategory id="application" label="Application" collapsed={Boolean(collapsedMetricCategories.application)} onToggle={() => toggleMetricCategory('application')}>
+            {health?.services.total ? <MetricCard icon={Network} iconClassName="boundary-icon" label="Service exposure"
+              value={`${health.services.external} external`} detail={`${health.services.total} services · ${health.routes.total} routes · ${health.routes.tls} TLS`}
+              title="Service and endpoint exposure" onClick={() => {}} /> : null}
+            {health?.services.total ? <MetricCard icon={Network} iconClassName="healthy-icon" label="Service endpoints"
+              value={`${health.services.total - health.services.withoutReadyEndpoints}/${health.services.total}`} detail={`${health.services.withoutReadyEndpoints} without ready endpoints`}
+              title="Services with ready endpoints" onClick={() => {}} /> : null}
+            {health?.application.servicesTotal ? <MetricCard icon={Activity} iconClassName="healthy-icon" label="Application availability"
+              value={`${health.application.servicesHealthy}/${health.application.servicesTotal}`} detail={`${health.application.pendingPods} pending · ${health.application.failedPods} failed pods`}
+              title="Services with ready endpoints and pod lifecycle state" onClick={() => {}} /> : null}
+            </MetricCategory>
+            <MetricCategory id="security" label="Security & policy" collapsed={Boolean(collapsedMetricCategories.security)} onToggle={() => toggleMetricCategory('security')}>
+            {health?.policies.total ? <MetricCard icon={ShieldCheck} iconClassName="policy-icon" label="Policy coverage"
+              value={`${health.policies.protectedNamespaces}/${health.policies.namespaces}`} detail={`${health.policies.defaultDenyNamespaces ?? 0} default-deny · ${health.policies.unusedPolicies ?? 0} unused`}
+              title="Namespaces covered by NetworkPolicies" onClick={() => {}} /> : null}
+            {health?.policies.total ? <MetricCard icon={ShieldCheck} iconClassName="policy-icon" label="Policy gaps"
+              value={`${health.policies.namespacesWithoutPolicy ?? 0} namespaces`} detail={`${health.policies.defaultDenyIngressNamespaces ?? 0} ingress · ${health.policies.defaultDenyEgressNamespaces ?? 0} egress default-deny`}
+              title="Namespaces without policy coverage" onClick={() => {}} /> : null}
+            {health?.operators?.total ? <MetricCard icon={Activity} iconClassName="operator-icon" label="Platform health"
+              value={health.operators.degraded || health.operators.unavailable ? 'Attention' : 'Healthy'} detail={`${health.operators.degraded} degraded · ${health.operators.unavailable} unavailable`}
+              title="OpenShift ClusterOperator health" onClick={() => {}} /> : null}
+            {health?.disruptionBudgets.total ? <MetricCard icon={ShieldCheck} iconClassName="policy-icon" label="Resilience"
+              value={`${health.disruptionBudgets.total - health.disruptionBudgets.atRisk}/${health.disruptionBudgets.total}`} detail={`${health.disruptionBudgets.atRisk} budgets at risk`}
+              title="PodDisruptionBudget availability" onClick={() => {}} /> : null}
+            {health?.warningEvents ? <MetricCard icon={TriangleAlert} iconClassName="drop-icon" label="Recent incidents"
+              value={formatCompactNumber(health.warningEvents)} detail={`${health.recentWarnings.length} warning events available`}
+              title="Recent Kubernetes warning events" onClick={() => {}} /> : null}
+            {hasApiServerMetrics && apiServer && <MetricCard icon={Gauge} iconClassName="latency-icon" label="API server"
+              value={apiServer.apiLatencyMs != null ? `p95 ${formatMilliseconds(apiServer.apiLatencyMs)}` : apiServer.apiRequestRate != null ? `${formatCompactNumber(apiServer.apiRequestRate)} req/s` : `${formatCompactNumber(apiServer.apiErrorRate ?? 0)} errors/s`}
+              detail={[apiServer.apiRequestRate != null && `${formatCompactNumber(apiServer.apiRequestRate)} req/s`, apiServer.apiErrorRate != null && `${formatCompactNumber(apiServer.apiErrorRate)} errors/s`].filter(Boolean).join(' · ') || 'API telemetry'}
+              title="Kubernetes API request rate, errors and p95 latency" onClick={() => {}} />}
+            {health?.security.serviceAccounts ? <MetricCard icon={ShieldCheck} iconClassName="policy-icon" label="Security posture"
+              value={`${health.security.serviceAccounts} identities`} detail={`${health.security.roleBindings} role bindings · ${health.security.sccs ?? 0} SCCs`}
+              title="Service accounts and authorization bindings" onClick={() => {}} /> : null}
+            {health?.imagePullFailures ? <MetricCard icon={TriangleAlert} iconClassName="drop-icon" label="Image failures"
+              value={formatCompactNumber(health.imagePullFailures)} detail="Pods unable to pull images"
+              title="ImagePullBackOff and image errors" onClick={() => {}} /> : null}
+            {health?.storageDetails?.capacityBytes ? <MetricCard icon={Server} iconClassName="storage-icon" label="Storage capacity"
+              value={`${formatBytes(health.storageDetails.usedBytes ?? 0)} / ${formatBytes(health.storageDetails.capacityBytes)}`} detail={`${health.storageDetails.growthBytesPerDay == null ? 'Growth unavailable' : `${formatBytes(health.storageDetails.growthBytesPerDay)}/day`} · backup ${health.storageDetails.backupAgeHours ?? '—'}h`}
+              title="Storage usage, growth and backup freshness" onClick={() => {}} /> : null}
+            {hasApiServerMetrics && apiServer?.apiErrorRate != null && <MetricCard icon={TriangleAlert} iconClassName="drop-icon" label="API errors"
+              value={`${formatCompactNumber(apiServer.apiErrorRate)}/s`} detail="Kubernetes API 5xx responses"
+              title="Kubernetes API server error rate" onClick={() => {}} />}
+            </MetricCategory>
+            <MetricCategory id="network" label="Network" collapsed={Boolean(collapsedMetricCategories.network)} onToggle={() => toggleMetricCategory('network')}>
+            {health?.dns && <MetricCard icon={Search} iconClassName="dns-icon" label="Cluster DNS"
+              value={health.dns.errorRate == null ? 'Measured' : `${(health.dns.errorRate * 100).toLocaleString('en-US', { maximumFractionDigits: 2 })}% errors`}
+              detail={health.dns.requests == null ? 'CoreDNS metrics' : `${formatCompactNumber(health.dns.requests)} req/s`}
+              title="CoreDNS request and error rate" onClick={() => selectMetricFromSummary('dns')} />}
             {hasObservedTraffic && <MetricCard icon={ArrowDownUp} iconClassName="traffic-icon" label="Observed traffic" value={formatRate(totalRate)}
               detail={`${cardFlows.length} directed flows`} active={metric === 'traffic'} title="Show all traffic"
               onClick={() => selectMetricFromSummary('traffic', 'all')} />}
@@ -1396,6 +1646,11 @@ function TopologyViewer({ onRegenerate, dataSource, capabilities, connectionErro
               value={securedTrafficPercent === null ? 'Unavailable' : `${securedTrafficPercent.toLocaleString('en-US', { maximumFractionDigits: 1 })}%`}
               detail={tlsSummary.versions.length > 0 ? tlsSummary.versions.join(' · ') : 'TLS observed'}
               active={tlsMode} title="Show traffic with TLS observations" onClick={() => selectMetricFromSummary('tls')} />}
+            {health?.freshness && <MetricCard icon={Clock3} iconClassName="latency-icon" label="Data freshness"
+              value="Current" detail={Object.entries(health.freshness).filter(([, value]) => value).map(([source, value]) => `${source} ${Math.max(0, Math.round((Date.now() - new Date(value as string).getTime()) / 1000))}s`).join(' · ')}
+              title="Age of the latest data from each source" onClick={() => {}} />}
+            </MetricCategory>
+            </div>
           </div>
           </section>
           <TopologySearch key={searchRevision} snapshot={snapshot} filters={filters} onPick={pickFilter}
@@ -1486,14 +1741,14 @@ function TopologyViewer({ onRegenerate, dataSource, capabilities, connectionErro
                 viewRevision={viewRevision} onOwner={selectOwner} onRoute={selectRoute} onNamespace={browseNamespace} onPeer={selectPeer} hoveredFlowId={hoveredFlowId}
                 selectedGroupId={browsedGroup?.id} onGroup={browseGroup} onGroupScroll={scrollGroup}
                 visibleGroupMemberIds={browsedGroup ? new Set(groupMembers.map(member => member.id)) : undefined}
-                hoveredGroupMemberId={browsedGroup ? hoveredRow : undefined} hoveredNodeNamespace={canBrowseFloors ? hoveredRow : undefined}
+                hoveredGroupMemberId={browsedGroup ? hoveredRow : undefined} hoveredNodeNamespace={canBrowseFloors ? (hoveredRow ?? hoveredOperationNamespace) : hoveredOperationNamespace}
                 showChildPreviews={showChildPreviews}
                 highlights={map.highlights} onPod={selectPod}
                 browsingNode={browsingNode?.id} onBrowseNode={layout === 'nodes' ? browseNode : undefined}
                 onStepFloor={canBrowseFloors ? stepFloor : undefined} ownerPodPage={ownerPodPage ?? undefined}
                 onStepOwnerPods={layout === 'owners' ? stepOwnerPods : undefined}
                 onStepNamespaceChildren={layout === 'namespaces' ? stepNamespaceChildren : undefined} hoveredPodId={hoveredOwnerPodId}
-                hoveredOwnerId={hoveredNamespaceOwnerId} selectedNamespaceId={selectedNamespaceName}
+                hoveredOwnerId={hoveredNamespaceOwnerId} selectedNamespaceId={selectedNamespaceName ?? hoveredOperationNamespace}
                 childrenMode={layout === 'nodes' ? nodeChildrenMode : layout === 'namespaces' ? namespaceChildrenMode : undefined}
                 namespacePageSize={layout === 'nodes' ? nodeNamespacePageSize : undefined} childPageSize={layout === 'nodes' ? nodeChildrenPageSize : undefined}
                 hoveredNodeChildId={layout === 'nodes' && nodeChildrenMode !== 'namespaces' ? hoveredNodeChildId : undefined}
@@ -1555,7 +1810,14 @@ function TopologyViewer({ onRegenerate, dataSource, capabilities, connectionErro
             </div>
           </section>
 
-          {(hasNetworkMetrics || hasSidePanelContent) && <aside className="flows-panel" ref={flowsPanel} aria-labelledby="traffic-title">
+          {(hasNetworkMetrics || hasSidePanelContent || Boolean(health)) && <aside className={`flows-panel${!hasSidePanelContent && panelTab === 'insights' ? ' flows-panel-insights' : ''}`} ref={flowsPanel} aria-label="Topology details">
+            {!hasSidePanelContent && <div className="panel-tabs" role="tablist" aria-label="Topology side panel">
+              {health && <button type="button" role="tab" aria-selected={panelTab === 'insights'} onClick={() => setPanelTab('insights')}><ShieldCheck size={14} /> Platform insights</button>}
+              {health && <button type="button" role="tab" aria-selected={panelTab === 'operations'} onClick={() => setPanelTab('operations')}><TriangleAlert size={14} /> Operations <span className="panel-tab-count">{operationItemCount(health)}</span></button>}
+              {hasNetworkMetrics && <button type="button" role="tab" aria-selected={panelTab === 'traffic'} onClick={() => setPanelTab('traffic')}><Activity size={14} /> {dnsMode ? 'DNS flows' : tlsMode ? 'TLS flows' : selectedPod ? 'Pod traffic' : 'Network'}{flowQuery.trim() && ' (filtered)'} <span className="panel-tab-count">{ranked.length}</span></button>}
+            </div>}
+            {!hasSidePanelContent && panelTab === 'insights' && health && <ClusterHealthInsights health={health} />}
+            {!hasSidePanelContent && panelTab === 'operations' && health && <OperationsInsights health={health} onSelect={selectOperationItem} onHover={hoverOperationItem} />}
             {activeFloorPage && browsingNode && selection?.type !== 'owner' && selection?.type !== 'pod' && selection?.type !== 'namespace' && (
               <>
                 {activeNodeBrowserMode === 'namespaces' ? <NodeFloorBrowser key={browsingNode.id} node={browsingNode} page={browserPage} pageSize={nodeNamespacePageSize}
@@ -1607,9 +1869,8 @@ function TopologyViewer({ onRegenerate, dataSource, capabilities, connectionErro
                 setFlowLimit(pageSize);
               }} />
             )}
-            {showTrafficTable && <>
+            {showTrafficTable && panelTab === 'traffic' && <>
             <div className="flows-header">
-              <div className="section-heading"><h2 id="traffic-title">{dnsMode ? 'DNS flows' : tlsMode ? 'TLS flows' : selectedPod ? 'Pod traffic' : 'Traffic flows'}{flowQuery.trim() && ' (filtered)'}</h2><span className="flow-count">{ranked.length}</span></div>
               <div className="metric-controls" role="group" aria-label="Flow metric" ref={flowMetricControls}>
                 {metrics.map(({ id, name, icon: Icon }) => (
                   <button type="button" key={id} aria-pressed={metric === id} onClick={() => selectMetric(id)}><Icon size={14} /> {name}</button>
@@ -1678,7 +1939,7 @@ function TopologyViewer({ onRegenerate, dataSource, capabilities, connectionErro
                 </dl>
               </section>
             )}
-            {showTrafficTable && <>
+            {showTrafficTable && panelTab === 'traffic' && <>
             <ol className="flow-list">
               {ranked.slice(0, visibleFlowLimit).map(flow => (
                 <li key={flow.id}>

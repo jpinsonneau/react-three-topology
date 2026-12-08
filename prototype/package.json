@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "dev:mock": "VITE_DATA_SOURCE=mock vite",
+    "dev:mock": "node scripts/dev-mock.mjs",
     "dev:kubernetes": "node scripts/dev-kubernetes.mjs",
     "dev:kind": "KUBE_CONTEXT=kind-kind node scripts/dev-kubernetes.mjs",
     "build": "tsc --noEmit && vite build",

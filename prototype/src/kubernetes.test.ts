@@ -31,6 +31,18 @@ describe('Kubernetes inventory adapter', () => {
     expect(snapshot.directPodsForNamespace('default')[0].ip).toMatch(/^pod-/);
   });
 
+  it('preserves workload and node health from Kubernetes status', () => {
+    const snapshot = buildTopologyFromKubernetes({
+      nodes: [{ metadata: { name: 'worker-a' }, status: { conditions: [{ type: 'Ready', status: 'True' }] } }],
+      namespaces: [{ metadata: { name: 'storefront' } }],
+      workloads: [{ kind: 'Deployment', items: [{ metadata: { name: 'web', namespace: 'storefront' }, spec: { replicas: 2 }, status: { replicas: 2, availableReplicas: 1, unavailableReplicas: 1 } }] }],
+      pods: [],
+    });
+    expect(snapshot.nodes[0].health).toMatchObject({ ready: true });
+    expect(snapshot.health).toBeUndefined();
+    expect(snapshot.owners).toEqual([{ id: 'storefront/web', name: 'web', namespace: 'storefront', kind: 'Deployment' }]);
+  });
+
   it('ignores stale placements whose node disappeared during the API snapshot', () => {
     const snapshot = createInventory({
       nodes: [{ id: 'worker-a', name: 'worker-a', zone: 'zone-a' }],

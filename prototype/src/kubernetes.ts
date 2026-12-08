@@ -1,5 +1,5 @@
 import { createInventory } from './topology';
-import type { ClusterNode, ExternalPeer, LokiFlowDetails, Placement, Pod, ResourceUsage, Topology, TrafficFlow, TlsDetails, WorkloadKind, WorkloadOwner } from './topology';
+import type { ClusterHealth, ClusterNode, ExternalPeer, LokiFlowDetails, Placement, Pod, ResourceUsage, Topology, TrafficFlow, TlsDetails, WorkloadKind, WorkloadOwner } from './topology';
 
 let apiPrefix = import.meta.env.VITE_KUBE_API_PREFIX ?? '/kube-api';
 let prometheusPrefix = import.meta.env.VITE_PROMETHEUS_API_PREFIX ?? '/prometheus-api';
@@ -34,16 +34,18 @@ type PrometheusResponse = { status?: string; data?: { resultType?: string; resul
 type LokiResult = { stream?: Record<string, string>; values?: Array<[string, string]> };
 type LokiResponse = { data?: { result?: LokiResult[] } };
 
-export type KubernetesNode = KubernetesObject & { metadata: NonNullable<KubernetesObject['metadata']> };
+export type KubernetesNode = KubernetesObject & { metadata: NonNullable<KubernetesObject['metadata']>; spec?: { unschedulable?: boolean }; status?: { conditions?: Array<{ type?: string; status?: string }> } };
 export type KubernetesNamespace = KubernetesObject & { metadata: NonNullable<KubernetesObject['metadata']> };
 export type KubernetesPod = KubernetesObject & {
   metadata: NonNullable<KubernetesObject['metadata']>;
   status?: { podIP?: string };
-  spec?: { nodeName?: string };
+  spec?: { nodeName?: string; hostNetwork?: boolean; containers?: Array<{ securityContext?: { privileged?: boolean; runAsUser?: number; runAsNonRoot?: boolean }; resources?: { requests?: Record<string, string>; limits?: Record<string, string> } }> };
 };
 
 export type KubernetesWorkload = KubernetesObject & {
   metadata: NonNullable<KubernetesObject['metadata']>;
+  spec?: Record<string, unknown>;
+  status?: Record<string, unknown>;
 };
 
 export type KubernetesInventoryInput = {
@@ -53,10 +55,12 @@ export type KubernetesInventoryInput = {
   workloads?: Array<{ kind: WorkloadKind; items: KubernetesWorkload[] }>;
   usage?: { nodes?: Map<string, ResourceUsage>; pods?: Map<string, ResourceUsage> };
   externals?: ExternalPeer[];
+  health?: ClusterHealth;
 };
 
 export type KubernetesCapabilities = {
   kubernetesApi: boolean;
+  kubernetesVersion?: string;
   metricsApi: boolean;
   metricsApiVersion?: string;
   resources: Set<string>;
@@ -113,12 +117,19 @@ function stablePodIp(namespace: string, name: string) {
  * This function intentionally has no network dependency, making it usable with
  * API fixtures and keeping the mock UI independent from a cluster.
  */
-export function buildTopologyFromKubernetes({ nodes: nodeObjects, namespaces: namespaceObjects, pods: podObjects, workloads = [], usage, externals = [] }: KubernetesInventoryInput): Topology {
+export function buildTopologyFromKubernetes({ nodes: nodeObjects, namespaces: namespaceObjects, pods: podObjects, workloads = [], usage, externals = [], health }: KubernetesInventoryInput): Topology {
   const nodes: ClusterNode[] = nodeObjects.map(node => ({
     id: objectName(node),
     name: objectName(node),
     zone: node.metadata.labels?.['topology.kubernetes.io/zone'] ?? node.metadata.labels?.['failure-domain.beta.kubernetes.io/zone'] ?? 'unknown-zone',
     region: node.metadata.labels?.['topology.kubernetes.io/region'] ?? node.metadata.labels?.['failure-domain.beta.kubernetes.io/region'] ?? 'unknown-region',
+    ...(node.status || node.spec ? { health: {
+      ready: node.status?.conditions?.find(condition => condition.type === 'Ready')?.status === 'True',
+      memoryPressure: node.status?.conditions?.find(condition => condition.type === 'MemoryPressure')?.status === 'True',
+      diskPressure: node.status?.conditions?.find(condition => condition.type === 'DiskPressure')?.status === 'True',
+      pidPressure: node.status?.conditions?.find(condition => condition.type === 'PIDPressure')?.status === 'True',
+      unschedulable: node.spec?.unschedulable,
+    } } : {}),
     ...usage?.nodes?.get(objectName(node)),
   })).filter(node => node.id);
   const nodeByName = new Map(nodes.map(node => [node.name, node]));
@@ -206,7 +217,7 @@ export function buildTopologyFromKubernetes({ nodes: nodeObjects, namespaces: na
     pods: ownedPods,
     standalonePods,
   });
-  return { ...inventory, flows: [] };
+  return { ...inventory, flows: [], health };
 }
 
 async function requestJson<T>(path: string): Promise<T> {
@@ -358,6 +369,232 @@ function mergeResourceUsage(base: { nodes?: Map<string, ResourceUsage>; pods?: M
   for (const [key, value] of extra.nodes) nodes.set(key, { ...nodes.get(key), ...value });
   for (const [key, value] of extra.pods) pods.set(key, { ...pods.get(key), ...value });
   return { nodes, pods };
+}
+
+type HealthInputs = {
+  nodes: KubernetesNode[];
+  namespaces?: KubernetesNamespace[];
+  pods: KubernetesPod[];
+  workloads: Array<{ kind: WorkloadKind; items: KubernetesWorkload[] }>;
+  services?: Array<KubernetesObject & { spec?: { type?: string; clusterIP?: string }; status?: { loadBalancer?: { ingress?: unknown[] } } }>;
+  endpointSlices?: Array<KubernetesObject & { endpoints?: Array<{ conditions?: { ready?: boolean } }>; addressType?: string }>;
+  pvc?: Array<KubernetesObject & { status?: { phase?: string } }>;
+  events?: Array<KubernetesObject & { type?: string; reason?: string; message?: string; lastTimestamp?: string; eventTime?: string }>;
+  routes?: Array<KubernetesObject & { spec?: { tls?: unknown }; status?: { ingress?: Array<{ conditions?: Array<{ type?: string; status?: string }> }> } }>;
+  networkPolicies?: KubernetesNetworkPolicy[];
+  pdb?: Array<KubernetesObject & { status?: { disruptionsAllowed?: number; currentHealthy?: number; desiredHealthy?: number } }>;
+  jobs?: Array<KubernetesWorkload>;
+  operators?: Array<KubernetesObject & { status?: { conditions?: Array<{ type?: string; status?: string }> } }>;
+  hpas?: Array<KubernetesObject & { status?: { currentReplicas?: number; desiredReplicas?: number; currentMetrics?: unknown[] } }>;
+  cronJobs?: Array<KubernetesWorkload>;
+  dnsSignals?: { requests?: number; errors?: number; errorRate?: number };
+  controlPlaneSignals?: { apiRequestRate?: number; apiErrorRate?: number; apiLatencyMs?: number };
+  serviceAccounts?: KubernetesObject[];
+  roleBindings?: KubernetesObject[];
+  clusterRoleBindings?: KubernetesObject[];
+  sccs?: KubernetesObject[];
+  kubernetesVersion?: string;
+  podRestarts?: Map<string, number>;
+  podOoms?: Map<string, number>;
+  nodeSignals?: Map<string, Pick<NonNullable<import('./topology').ClusterNode['health']>, 'load1' | 'cpuPercent' | 'memoryPercent' | 'diskPercent'>>;
+};
+
+type KubernetesNetworkPolicy = KubernetesObject & {
+  metadata: NonNullable<KubernetesObject['metadata']>;
+  spec?: {
+    podSelector?: { matchLabels?: Record<string, string>; matchExpressions?: Array<{ key?: string; operator?: string; values?: string[] }> };
+    policyTypes?: string[];
+    ingress?: unknown[];
+    egress?: unknown[];
+  };
+};
+
+function policySelectsPod(policy: KubernetesNetworkPolicy, pod: KubernetesPod) {
+  if (objectNamespace(policy) !== objectNamespace(pod)) return false;
+  const selector = policy.spec?.podSelector;
+  const labels = pod.metadata.labels ?? {};
+  for (const [key, value] of Object.entries(selector?.matchLabels ?? {})) if (labels[key] !== value) return false;
+  for (const expression of selector?.matchExpressions ?? []) {
+    const key = expression.key ?? '';
+    const values = expression.values ?? [];
+    const present = Object.prototype.hasOwnProperty.call(labels, key);
+    const matches = values.includes(labels[key] ?? '');
+    if (expression.operator === 'Exists' && !present) return false;
+    if (expression.operator === 'DoesNotExist' && present) return false;
+    if (expression.operator === 'In' && !matches) return false;
+    if (expression.operator === 'NotIn' && (!present || matches)) return false;
+  }
+  return true;
+}
+
+function workloadHealth(kind: WorkloadKind, item: KubernetesWorkload, restarts: Map<string, number>, ooms: Map<string, number>): import('./topology').WorkloadHealth {
+  const status = item.status ?? {};
+  const spec = item.spec ?? {};
+  const numberValue = (...keys: string[]) => keys.map(key => status[key] ?? spec[key]).find(value => typeof value === 'number') as number | undefined;
+  const desired = numberValue('replicas', 'desiredNumberScheduled', 'desiredScheduled', 'parallelism');
+  const current = numberValue('replicas', 'currentNumberScheduled', 'currentScheduled', 'active');
+  const available = numberValue('availableReplicas', 'numberAvailable', 'succeeded');
+  const ready = numberValue('readyReplicas', 'numberReady');
+  const unavailable = numberValue('unavailableReplicas', 'numberUnavailable');
+  const namespace = objectNamespace(item);
+  const name = objectName(item);
+  const id = `${namespace}/${name}`;
+  const workloadPods = [...restarts.entries()].filter(([key]) => key.startsWith(`${namespace}/`));
+  const restartCount = workloadPods.reduce((sum, [, value]) => sum + value, 0);
+  const healthy = (unavailable ?? 0) === 0 && (desired == null || (available ?? ready ?? current ?? 0) >= desired);
+  return { id, namespace, name, kind, desired, current, available, ready, unavailable, restarts: restartCount || undefined, oomKills: ooms.get(id), healthy };
+}
+
+function buildClusterHealth(input: HealthInputs): ClusterHealth {
+  const podHealth = input.pods.map(pod => {
+    const namespace = objectNamespace(pod);
+    const name = objectName(pod);
+    const conditions = (pod as KubernetesPod & { status?: { conditions?: Array<{ type?: string; status?: string }>; containerStatuses?: Array<{ ready?: boolean; restartCount?: number; lastState?: { terminated?: { reason?: string; finishedAt?: string } } }> } }).status;
+    const ready = conditions?.conditions?.find(condition => condition.type === 'Ready')?.status === 'True';
+    const restarts = input.podRestarts?.get(`${namespace}/${name}`) ?? conditions?.containerStatuses?.reduce((sum, container) => sum + (container.restartCount ?? 0), 0) ?? 0;
+    const reason = conditions?.containerStatuses?.map(container => container.lastState?.terminated?.reason).find(Boolean);
+    return { ready, restarts, oom: input.podOoms?.get(`${namespace}/${name}`) ?? 0, reason };
+  });
+  const workloads = input.workloads.flatMap(({ kind, items }) => items.map(item => workloadHealth(kind, item, input.podRestarts ?? new Map(), input.podOoms ?? new Map())));
+  const readyEndpoints = new Map<string, number>();
+  for (const slice of input.endpointSlices ?? []) {
+    const service = slice.metadata?.labels?.['kubernetes.io/service-name'];
+    if (!service) continue;
+    readyEndpoints.set(service, (readyEndpoints.get(service) ?? 0) + (slice.endpoints ?? []).filter(endpoint => endpoint.conditions?.ready !== false).length);
+  }
+  const services = input.services ?? [];
+  const externalServices = services.filter(service => service.spec?.type === 'LoadBalancer' || service.spec?.type === 'NodePort' || service.spec?.type === 'ExternalName').length;
+  const routes = input.routes ?? [];
+  const admittedRoutes = routes.filter(route => route.status?.ingress?.some(ingress => ingress.conditions?.some(condition => condition.type === 'Admitted' && condition.status === 'True'))).length;
+  const tlsRoutes = routes.filter(route => Boolean(route.spec?.tls)).length;
+  const pvc = input.pvc ?? [];
+  const warnings = (input.events ?? []).filter(event => event.type === 'Warning');
+  const recentWarnings = warnings.slice(-20).map(event => ({ reason: event.reason, message: event.message, namespace: objectNamespace(event), name: objectName(event), lastTimestamp: event.lastTimestamp ?? event.eventTime }));
+  const policyNamespaces = new Set((input.networkPolicies ?? []).map(policy => objectNamespace(policy)).filter(Boolean));
+  const namespaceCount = input.namespaces?.length ?? new Set(input.pods.map(pod => objectNamespace(pod)).filter(Boolean)).size;
+  const policyDetails = (input.networkPolicies ?? []).map(policy => {
+    const spec = policy.spec ?? {};
+    const types = spec.policyTypes ?? ['Ingress'];
+    const ingressRules = spec.ingress?.length ?? 0;
+    const egressRules = spec.egress?.length ?? 0;
+    const defaultDenyIngress = types.includes('Ingress') && ingressRules === 0;
+    const defaultDenyEgress = types.includes('Egress') && egressRules === 0;
+    return { name: objectName(policy), namespace: objectNamespace(policy), selectedPods: input.pods.filter(pod => policySelectsPod(policy, pod)).length, ingressRules, egressRules, defaultDenyIngress, defaultDenyEgress };
+  });
+  const defaultDenyNamespaces = new Set(policyDetails.filter(policy => policy.defaultDenyIngress || policy.defaultDenyEgress).map(policy => policy.namespace));
+  const pdb = input.pdb ?? [];
+  const operators = input.operators;
+  const hpas = input.hpas ?? [];
+  const nodesWithTopology = input.nodes.filter(node => node.metadata.labels?.['topology.kubernetes.io/zone'] || node.metadata.labels?.['failure-domain.beta.kubernetes.io/zone']);
+  const regions = new Set(input.nodes.map(node => node.metadata.labels?.['topology.kubernetes.io/region'] ?? node.metadata.labels?.['failure-domain.beta.kubernetes.io/region']).filter(Boolean));
+  const failedPods = input.pods.filter(pod => ['Failed', 'Unknown'].includes(String((pod as KubernetesPod & { status?: { phase?: string } }).status?.phase))).length;
+  const pendingPods = input.pods.filter(pod => String((pod as KubernetesPod & { status?: { phase?: string } }).status?.phase) === 'Pending').length;
+  let requestedCpuCores = 0; let requestedMemoryBytes = 0; let podsWithRequests = 0; let overProvisionedPods = 0;
+  let privilegedPods = 0; let hostNetworkPods = 0; let rootContainers = 0;
+  for (const pod of input.pods) {
+    const spec = pod.spec;
+    if (spec?.hostNetwork) hostNetworkPods++;
+    let hasRequests = false;
+    for (const container of spec?.containers ?? []) {
+      const cpu = parseQuantity(container.resources?.requests?.cpu); const memory = parseQuantity(container.resources?.requests?.memory);
+      if (cpu != null) { requestedCpuCores += cpu; hasRequests = true; }
+      if (memory != null) { requestedMemoryBytes += memory; hasRequests = true; }
+      if (container.securityContext?.privileged) privilegedPods++;
+      if (container.securityContext?.runAsUser === 0 || container.securityContext?.runAsNonRoot === false) rootContainers++;
+    }
+    if (hasRequests) podsWithRequests++; else if ((pod.status as { phase?: string } | undefined)?.phase === 'Running') overProvisionedPods++;
+  }
+  return {
+    workloads, unhealthyWorkloads: workloads.filter(workload => !workload.healthy).length,
+    restartingPods: podHealth.filter(pod => pod.restarts > 0).length,
+    oomPods: podHealth.filter(pod => pod.oom > 0).length,
+    notReadyPods: podHealth.filter(pod => !pod.ready).length,
+    warningEvents: warnings.length, recentWarnings,
+    services: { total: services.length, withoutReadyEndpoints: services.filter(service => !readyEndpoints.get(objectName(service))).length, external: externalServices },
+    routes: { total: routes.length, admitted: admittedRoutes, rejected: Math.max(0, routes.length - admittedRoutes), tls: tlsRoutes },
+    storage: { total: pvc.length, bound: pvc.filter(item => item.status?.phase === 'Bound').length, pending: pvc.filter(item => item.status?.phase === 'Pending').length, failed: pvc.filter(item => item.status?.phase === 'Failed').length },
+    policies: {
+      namespaces: namespaceCount, protectedNamespaces: policyNamespaces.size, total: input.networkPolicies?.length ?? 0,
+      namespacesWithoutPolicy: Math.max(0, namespaceCount - policyNamespaces.size),
+      defaultDenyNamespaces: defaultDenyNamespaces.size,
+      defaultDenyIngressNamespaces: new Set(policyDetails.filter(policy => policy.defaultDenyIngress).map(policy => policy.namespace)).size,
+      defaultDenyEgressNamespaces: new Set(policyDetails.filter(policy => policy.defaultDenyEgress).map(policy => policy.namespace)).size,
+      selectedPods: policyDetails.reduce((sum, policy) => sum + policy.selectedPods, 0),
+      unusedPolicies: policyDetails.filter(policy => policy.selectedPods === 0).length,
+      details: policyDetails,
+    },
+    disruptionBudgets: { total: pdb.length, atRisk: pdb.filter(item => (item.status?.disruptionsAllowed ?? 0) === 0).length },
+    jobs: { total: input.jobs?.length ?? 0, failed: input.jobs?.filter(item => Number(item.status?.failed ?? 0) > 0).length ?? 0, active: input.jobs?.filter(item => Number(item.status?.active ?? 0) > 0).length ?? 0 },
+    operators: operators ? { total: operators.length, degraded: operators.filter(item => item.status?.conditions?.some(condition => condition.type === 'Degraded' && condition.status === 'True')).length, unavailable: operators.filter(item => item.status?.conditions?.some(condition => condition.type === 'Available' && condition.status !== 'True')).length } : undefined,
+    scheduling: { unschedulableNodes: input.nodes.filter(node => node.spec?.unschedulable).length, zones: new Set(nodesWithTopology.map(node => node.metadata.labels?.['topology.kubernetes.io/zone'] ?? node.metadata.labels?.['failure-domain.beta.kubernetes.io/zone'])).size, regions: regions.size },
+    autoscaling: { total: hpas.length, atLimit: hpas.filter(hpa => (hpa.status?.currentReplicas ?? 0) >= (hpa.status?.desiredReplicas ?? Number.MAX_SAFE_INTEGER)).length },
+    cronJobs: { total: input.cronJobs?.length ?? 0, missedOrFailed: input.cronJobs?.filter(item => Number(item.status?.failed ?? 0) > 0).length ?? 0 },
+    dns: input.dnsSignals,
+    controlPlane: input.controlPlaneSignals,
+    security: { serviceAccounts: input.serviceAccounts?.length ?? 0, roleBindings: input.roleBindings?.length ?? 0, clusterRoleBindings: input.clusterRoleBindings?.length ?? 0, sccs: input.sccs?.length },
+    imagePullFailures: input.pods.filter(pod => {
+      const statuses = (pod as KubernetesPod & { status?: { containerStatuses?: Array<{ state?: { waiting?: { reason?: string } } }> } }).status?.containerStatuses ?? [];
+      return statuses.some(container => ['ImagePullBackOff', 'ErrImagePull', 'InvalidImageName'].includes(container.state?.waiting?.reason ?? ''));
+    }).length,
+    application: { servicesHealthy: services.filter(service => Boolean(readyEndpoints.get(objectName(service)))).length, servicesTotal: services.length, pendingPods, failedPods },
+    efficiency: { requestedCpuCores, requestedMemoryBytes, podsWithRequests, overProvisionedPods },
+    securityRisks: { privilegedPods, hostNetworkPods, rootContainers, namespacesWithoutPolicy: Math.max(0, namespaceCount - policyNamespaces.size) },
+    lifecycle: input.kubernetesVersion ? { kubernetesVersion: input.kubernetesVersion } : undefined,
+    podCount: input.pods.length,
+  };
+}
+
+async function loadPrometheusHealthSignals(capabilities: KubernetesCapabilities): Promise<Pick<HealthInputs, 'podRestarts' | 'podOoms' | 'nodeSignals' | 'dnsSignals' | 'controlPlaneSignals'>> {
+  if (!capabilities.prometheusApi) return {};
+  const has = (name: string) => capabilities.prometheusMetrics.has(name);
+  const [restarts, ooms, load, memory, disk, cpu, dnsRequests, dnsErrors, apiRequests, apiErrors, apiLatency] = await Promise.all([
+    has('kube_pod_container_status_restarts_total') ? requestPrometheusOptional<PrometheusResponse>('/api/v1/query', 'sum(kube_pod_container_status_restarts_total) by (namespace,pod)') : Promise.resolve(undefined),
+    has('container_oom_events_total') ? requestPrometheusOptional<PrometheusResponse>('/api/v1/query', 'sum(increase(container_oom_events_total[1h])) by (namespace,pod)') : Promise.resolve(undefined),
+    has('node_load1') ? requestPrometheusOptional<PrometheusResponse>('/api/v1/query', 'node_load1') : Promise.resolve(undefined),
+    has('node_memory_MemAvailable_bytes') && has('node_memory_MemTotal_bytes') ? requestPrometheusOptional<PrometheusResponse>('/api/v1/query', '100 * (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)') : Promise.resolve(undefined),
+    has('node_filesystem_avail_bytes') && has('node_filesystem_size_bytes') ? requestPrometheusOptional<PrometheusResponse>('/api/v1/query', '100 * (1 - node_filesystem_avail_bytes{mountpoint="/",fstype!=""} / node_filesystem_size_bytes{mountpoint="/",fstype!=""})') : Promise.resolve(undefined),
+    has('node_cpu_seconds_total') ? requestPrometheusOptional<PrometheusResponse>('/api/v1/query', '100 * sum(rate(node_cpu_seconds_total{mode!="idle"}[5m])) by (instance) / count by (instance) (node_cpu_seconds_total{mode="idle"})') : Promise.resolve(undefined),
+    has('coredns_dns_requests_total') ? requestPrometheusOptional<PrometheusResponse>('/api/v1/query', 'sum(rate(coredns_dns_requests_total[5m]))') : Promise.resolve(undefined),
+    has('coredns_dns_responses_total') ? requestPrometheusOptional<PrometheusResponse>('/api/v1/query', 'sum(rate(coredns_dns_responses_total{rcode!="NOERROR"}[5m]))') : Promise.resolve(undefined),
+    has('apiserver_request_total') ? requestPrometheusOptional<PrometheusResponse>('/api/v1/query', 'sum(rate(apiserver_request_total[5m]))') : Promise.resolve(undefined),
+    has('apiserver_request_total') ? requestPrometheusOptional<PrometheusResponse>('/api/v1/query', 'sum(rate(apiserver_request_total{code=~"5.."}[5m]))') : Promise.resolve(undefined),
+    has('apiserver_request_duration_seconds') ? requestPrometheusOptional<PrometheusResponse>('/api/v1/query', 'histogram_quantile(0.95, sum(rate(apiserver_request_duration_seconds_bucket[5m])) by (le))') : Promise.resolve(undefined),
+  ]);
+  const podRestarts = new Map<string, number>();
+  for (const result of restarts?.data?.result ?? []) {
+    const key = `${result.metric.namespace ?? ''}/${result.metric.pod ?? ''}`;
+    const value = metricValue(result); if (key !== '/' && value != null) podRestarts.set(key, value);
+  }
+  const podOoms = new Map<string, number>();
+  for (const result of ooms?.data?.result ?? []) {
+    const key = `${result.metric.namespace ?? ''}/${result.metric.pod ?? ''}`;
+    const value = metricValue(result); if (key !== '/' && value != null) podOoms.set(key, value);
+  }
+  const nodeSignals = new Map<string, Pick<NonNullable<import('./topology').ClusterNode['health']>, 'load1' | 'cpuPercent' | 'memoryPercent' | 'diskPercent'>>();
+  for (const result of load?.data?.result ?? []) {
+    const node = result.metric.node ?? result.metric.instance; const value = metricValue(result);
+    if (node && value != null) nodeSignals.set(node, { ...nodeSignals.get(node), load1: value });
+  }
+  for (const result of memory?.data?.result ?? []) {
+    const node = result.metric.node ?? result.metric.instance; const value = metricValue(result);
+    if (node && value != null) nodeSignals.set(node, { ...nodeSignals.get(node), memoryPercent: value });
+  }
+  for (const result of disk?.data?.result ?? []) {
+    const node = result.metric.node ?? result.metric.instance; const value = metricValue(result);
+    if (node && value != null) nodeSignals.set(node, { ...nodeSignals.get(node), diskPercent: value });
+  }
+  for (const result of cpu?.data?.result ?? []) {
+    const node = result.metric.node ?? result.metric.instance; const value = metricValue(result);
+    if (node && value != null) nodeSignals.set(node, { ...nodeSignals.get(node), cpuPercent: value });
+  }
+  const scalar = (response?: PrometheusResponse) => metricValue(response?.data?.result?.[0] ?? { metric: {} });
+  const dnsRequestRate = scalar(dnsRequests); const dnsErrorRate = scalar(dnsErrors);
+  const apiRequestRate = scalar(apiRequests); const apiErrorRate = scalar(apiErrors); const apiLatencyMs = scalar(apiLatency);
+  return {
+    podRestarts, podOoms, nodeSignals,
+    dnsSignals: dnsRequestRate == null && dnsErrorRate == null ? undefined : { requests: dnsRequestRate, errors: dnsErrorRate, errorRate: dnsRequestRate ? (dnsErrorRate ?? 0) / dnsRequestRate : undefined },
+    controlPlaneSignals: apiRequestRate == null && apiErrorRate == null && apiLatencyMs == null ? undefined : { apiRequestRate, apiErrorRate, apiLatencyMs: apiLatencyMs == null ? undefined : apiLatencyMs * 1000 },
+  };
 }
 
 export type ObservedInventory = {
@@ -686,7 +923,7 @@ function discoveryResources(value: { resources?: Array<{ name?: string }> } | un
 
 export async function detectKubernetesCapabilities(): Promise<KubernetesCapabilities> {
   const [version, core, groups] = await Promise.all([
-    requestOptional('/version'),
+    requestOptional<{ gitVersion?: string }>('/version'),
     requestOptional<{ resources?: Array<{ name?: string }> }>('/api/v1'),
     requestOptional<{ groups?: Array<{ name?: string; preferredVersion?: { groupVersion?: string } }> }>('/apis'),
   ]);
@@ -714,6 +951,7 @@ export async function detectKubernetesCapabilities(): Promise<KubernetesCapabili
   const lokiApi = Boolean(await requestLokiOptional('/loki/api/v1/status/buildinfo', {}));
   return {
     kubernetesApi: Boolean(version && core),
+    kubernetesVersion: version?.gitVersion,
     metricsApi: Boolean(metricsVersion),
     metricsApiVersion: metricsVersion,
     resources,
@@ -772,8 +1010,24 @@ export async function loadKubernetesSnapshot(options: KubernetesLoadOptions = {}
   const workloadKinds: WorkloadKind[] = ['Deployment', 'DaemonSet', 'StatefulSet', 'ReplicaSet', 'Job', 'CronJob'];
   const workloadResults = await Promise.all(workloadRequests);
   const workloads = workloadResults.flatMap((result, index) => result ? [{ kind: workloadKinds[index], items: result.items ?? [] }] : []);
+  const [services, endpointSlices, pvc, events, routes, networkPolicies, pdb, operators, hpas, serviceAccounts, roleBindings, clusterRoleBindings, sccs] = await Promise.all([
+    requestOptional<KubernetesList<KubernetesObject & { spec?: { type?: string; clusterIP?: string }; status?: { loadBalancer?: { ingress?: unknown[] } } }>>('/api/v1/services'),
+    requestOptional<KubernetesList<KubernetesObject & { endpoints?: Array<{ conditions?: { ready?: boolean } }>; addressType?: string }>>('/apis/discovery.k8s.io/v1/endpointslices'),
+    requestOptional<KubernetesList<KubernetesObject & { status?: { phase?: string } }>>('/api/v1/persistentvolumeclaims'),
+    requestOptional<KubernetesList<KubernetesObject & { type?: string; reason?: string; message?: string; lastTimestamp?: string; eventTime?: string }>>('/api/v1/events'),
+    requestOptional<KubernetesList<KubernetesObject & { spec?: { tls?: unknown }; status?: { ingress?: Array<{ conditions?: Array<{ type?: string; status?: string }> }> } }>>('/apis/route.openshift.io/v1/routes'),
+    requestOptional<KubernetesList<KubernetesNetworkPolicy>>('/apis/networking.k8s.io/v1/networkpolicies'),
+    requestOptional<KubernetesList<KubernetesObject & { status?: { disruptionsAllowed?: number; currentHealthy?: number; desiredHealthy?: number } }>>('/apis/policy/v1/poddisruptionbudgets'),
+    requestOptional<KubernetesList<KubernetesObject & { status?: { conditions?: Array<{ type?: string; status?: string }> } }>>('/apis/config.openshift.io/v1/clusteroperators'),
+    requestOptional<KubernetesList<KubernetesObject & { status?: { currentReplicas?: number; desiredReplicas?: number; currentMetrics?: unknown[] } }>>('/apis/autoscaling/v2/horizontalpodautoscalers'),
+    requestOptional<KubernetesList<KubernetesObject>>('/api/v1/serviceaccounts'),
+    requestOptional<KubernetesList<KubernetesObject>>('/apis/rbac.authorization.k8s.io/v1/rolebindings'),
+    requestOptional<KubernetesList<KubernetesObject>>('/apis/rbac.authorization.k8s.io/v1/clusterrolebindings'),
+    requestOptional<KubernetesList<KubernetesObject>>('/apis/security.openshift.io/v1/securitycontextconstraints'),
+  ]);
   query('kubernetes-inventory', 'kubernetes', 'Load nodes, namespaces, pods and owners', 'done');
   query('kubernetes-usage', 'kubernetes', 'Load CPU and memory usage', 'done');
+  const healthSignals = options.prometheus === false ? {} : await loadPrometheusHealthSignals(capabilities);
   const input = { nodes: nodes.items ?? [], namespaces: namespaces.items ?? [], pods: pods.items ?? [], workloads, usage };
   const baseSnapshot = buildTopologyFromKubernetes(input);
   if (options.prometheus !== false) query('prometheus-telemetry', 'prometheus', 'Query Prometheus / NetObserv metrics', 'running');
@@ -784,7 +1038,27 @@ export async function loadKubernetesSnapshot(options: KubernetesLoadOptions = {}
   // External peers are discovered from telemetry, so validate flows only
   // after rebuilding the inventory with those peers included. Validating
   // against baseSnapshot silently discarded every ingress/egress flow.
-  const snapshot = buildTopologyFromKubernetes({ ...input, usage: mergeResourceUsage(input.usage, telemetry.resourceUsage), externals: telemetry.externals });
+  const snapshot = buildTopologyFromKubernetes({ ...input, usage: mergeResourceUsage(input.usage, telemetry.resourceUsage), externals: telemetry.externals,
+    health: buildClusterHealth({ nodes: nodes.items ?? [], namespaces: namespaces.items ?? [], pods: pods.items ?? [], workloads, services: services?.items, endpointSlices: endpointSlices?.items,
+      pvc: pvc?.items, events: events?.items, routes: routes?.items, networkPolicies: networkPolicies?.items, pdb: pdb?.items,
+      jobs: workloadResults[4]?.items, cronJobs: workloadResults[5]?.items, operators: operators?.items, hpas: hpas?.items,
+      serviceAccounts: serviceAccounts?.items, roleBindings: roleBindings?.items, clusterRoleBindings: clusterRoleBindings?.items, sccs: sccs?.items,
+      kubernetesVersion: capabilities.kubernetesVersion, podRestarts: healthSignals.podRestarts, podOoms: healthSignals.podOoms, dnsSignals: healthSignals.dnsSignals, controlPlaneSignals: healthSignals.controlPlaneSignals }), });
+  for (const node of snapshot.nodes) {
+    const signals = healthSignals.nodeSignals?.get(node.name);
+    if (signals) node.health = { ...node.health, ...signals, podCount: snapshot.podsForNode(node.name).length };
+    else if (node.health) node.health = { ...node.health, podCount: snapshot.podsForNode(node.name).length };
+  }
+  for (const pod of snapshot.pods) {
+    const key = `${pod.namespace}/${pod.name}`;
+    const restarts = healthSignals.podRestarts?.get(key);
+    const oomKills = healthSignals.podOoms?.get(key);
+    const source = (pods.items ?? []).find(item => objectName(item) === pod.name && objectNamespace(item) === pod.namespace);
+    const statuses = (source as KubernetesPod & { status?: { conditions?: Array<{ type?: string; status?: string }>; containerStatuses?: Array<{ lastState?: { terminated?: { reason?: string } } }> } } | undefined)?.status;
+    const ready = statuses?.conditions?.find(condition => condition.type === 'Ready')?.status;
+    const reason = statuses?.containerStatuses?.map(container => container.lastState?.terminated?.reason).find(Boolean);
+    if (restarts != null || oomKills != null || ready != null || reason) pod.health = { ready: ready == null ? undefined : ready === 'True', restarts, oomKills, reason };
+  }
   const validFlows = telemetry.flows.filter(flow => Boolean(snapshot.endpoint(flow.source) && snapshot.endpoint(flow.destination)));
   return {
     snapshot: { ...snapshot, flows: validFlows },

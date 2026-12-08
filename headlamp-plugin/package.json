@@ -1,11 +1,13 @@
 {
   "name": "kubernetes-topology-headlamp-plugin",
   "version": "0.1.0",
+  "main": "main.js",
   "private": true,
   "description": "3D Kubernetes network topology viewer for Headlamp",
   "scripts": {
-    "start": "headlamp-plugin start",
-    "build": "headlamp-plugin build",
+    "prepare:deps": "node ../scripts/prepare-headlamp-plugin-deps.mjs",
+    "start": "npm run prepare:deps && NODE_ENV=production headlamp-plugin start",
+    "build": "npm run prepare:deps && headlamp-plugin build",
     "package": "headlamp-plugin package",
     "tsc": "headlamp-plugin tsc",
     "lint": "headlamp-plugin lint",

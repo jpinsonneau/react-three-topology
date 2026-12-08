@@ -23,3 +23,13 @@ npm run start
 Headlamp plugin builds package the route and its shared viewer code. The
 standalone Vite application remains under `prototype/` and continues to use
 its own authenticated proxy configuration.
+
+From the repository root, `npm run headlamp:dev:kind` creates or reuses a
+Kind cluster, applies a small multi-namespace demo workload, installs Metrics
+Server when available, watches this plugin, and launches Headlamp in Docker or
+Podman. Open `http://localhost:4466` and select the `network-topology` route.
+Use `--no-metrics` to skip the optional Metrics Server installation. The Kind
+cluster is kept after Ctrl-C so it can be reused on the next run. If `kubectl`
+is installed outside `PATH`, set `KUBECTL_BIN=/path/to/kubectl`. If a previous
+Headlamp process is still holding the port, use `--replace` to replace the
+launcher-owned container.

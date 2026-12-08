@@ -1,5 +1,5 @@
 import { createInventory } from './topology';
-import type { DnsObservation, ExternalPeer, Placement, Pod, Topology, TrafficFlow, WorkloadKind, WorkloadOwner } from './topology';
+import type { ClusterHealth, DnsObservation, ExternalPeer, Placement, Pod, Topology, TrafficFlow, WorkloadKind, WorkloadOwner, WorkloadHealth } from './topology';
 
 function makeFlow(index: number, source: Pod | ExternalPeer, destination: Pod | ExternalPeer,
   mbps: number, drops: number, rttMs: number | null, cause?: string, dns?: DnsObservation): TrafficFlow {
@@ -242,6 +242,86 @@ for (let index = 0; index < 18; index += 1) {
 
 export const defaultSnapshot: Topology = { ...inventory, flows };
 
+function mockHealth(snapshot: ReturnType<typeof createInventory>, random: () => number): ClusterHealth {
+  const number = (max: number) => Math.floor(random() * max);
+  const owners = snapshot.owners;
+  const workloads: WorkloadHealth[] = owners.map((owner, index) => {
+    const pods = snapshot.podsForOwner(owner.id).length;
+    const degraded = index % 23 === 0;
+    const desired = Math.max(1, pods + (index % 9 === 0 ? 1 : 0));
+    const available = degraded ? Math.max(0, desired - 1) : Math.min(desired, pods);
+    return { id: owner.id, namespace: owner.namespace, name: owner.name, kind: owner.kind, desired, current: pods, available,
+      ready: available, unavailable: Math.max(0, desired - available), restarts: index % 17 === 0 ? 1 + number(4) : undefined,
+      oomKills: index % 41 === 0 ? 1 : undefined, healthy: !degraded };
+  });
+  const warningCount = Math.max(4, Math.round(owners.length / 18));
+  const recentWarnings = Array.from({ length: Math.min(20, warningCount) }, (_, index) => ({
+    reason: ['FailedScheduling', 'BackOff', 'Unhealthy', 'FailedMount'][index % 4],
+    message: ['Insufficient memory', 'Container restarting', 'Readiness probe failed', 'Volume temporarily unavailable'][index % 4],
+    namespace: snapshot.namespaces[index % Math.max(1, snapshot.namespaces.length)]?.name,
+    name: owners[index % Math.max(1, owners.length)]?.name,
+    lastTimestamp: new Date(Date.now() - index * 11 * 60_000).toISOString(),
+  }));
+  const externalServices = Math.max(1, Math.round(snapshot.externals.length * .75));
+  const totalServices = Math.max(externalServices + 2, Math.round(snapshot.namespaces.length * .72));
+  const pvcTotal = Math.max(1, Math.round(snapshot.namespaces.length / 40));
+  const policyNamespaces = Math.round(snapshot.namespaces.length * .78);
+  const nodeCount = snapshot.nodes.length;
+  const health: ClusterHealth = {
+    workloads, unhealthyWorkloads: workloads.filter(workload => !workload.healthy).length,
+    restartingPods: snapshot.pods.filter((_, index) => index % 17 === 0).length,
+    oomPods: snapshot.pods.filter((_, index) => index % 41 === 0).length,
+    notReadyPods: snapshot.pods.filter((_, index) => index % 29 === 0).length,
+    warningEvents: warningCount, recentWarnings,
+    services: { total: totalServices, withoutReadyEndpoints: Math.max(1, Math.round(totalServices * .06)), external: externalServices },
+    routes: { total: Math.max(2, Math.round(externalServices * .8)), admitted: Math.max(1, Math.round(externalServices * .72)), rejected: Math.max(0, Math.round(externalServices * .08)), tls: Math.max(1, Math.round(externalServices * .62)) },
+    storage: { total: pvcTotal, bound: Math.max(0, pvcTotal - 1), pending: pvcTotal > 2 ? 1 : 0, failed: 0 },
+    policies: {
+      namespaces: snapshot.namespaces.length, protectedNamespaces: policyNamespaces, total: policyNamespaces + Math.round(snapshot.namespaces.length * .2),
+      namespacesWithoutPolicy: snapshot.namespaces.length - policyNamespaces, defaultDenyNamespaces: Math.max(1, Math.round(policyNamespaces * .42)),
+      defaultDenyIngressNamespaces: Math.max(1, Math.round(policyNamespaces * .3)), defaultDenyEgressNamespaces: Math.max(1, Math.round(policyNamespaces * .18)),
+      selectedPods: Math.round(snapshot.pods.length * .82), unusedPolicies: Math.max(1, Math.round(snapshot.namespaces.length * .04)),
+      details: snapshot.namespaces.slice(0, Math.min(24, snapshot.namespaces.length)).map((namespace, index) => ({
+        name: `${namespace.name}-policy`, namespace: namespace.name, selectedPods: namespace.pods ? Math.round(namespace.pods * .82) : 0,
+        ingressRules: index % 5 === 0 ? 0 : 1 + index % 4, egressRules: index % 7 === 0 ? 0 : 1 + index % 3,
+        defaultDenyIngress: index % 5 === 0, defaultDenyEgress: index % 7 === 0,
+      })),
+    },
+    disruptionBudgets: { total: Math.max(1, Math.round(owners.length / 12)), atRisk: Math.max(0, Math.round(owners.length / 80)) },
+    jobs: { total: Math.max(1, Math.round(owners.length / 18)), failed: Math.max(0, Math.round(owners.length / 150)), active: Math.max(1, Math.round(owners.length / 35)) },
+    operators: { total: 8, degraded: 0, unavailable: 0 },
+    scheduling: { unschedulableNodes: nodeCount > 2 ? 1 : 0, zones: new Set(snapshot.nodes.map(node => node.zone)).size, regions: new Set(snapshot.nodes.map(node => node.region)).size },
+    autoscaling: { total: Math.max(1, Math.round(owners.length / 15)), atLimit: Math.max(0, Math.round(owners.length / 80)) },
+    cronJobs: { total: Math.max(1, Math.round(owners.length / 25)), missedOrFailed: Math.max(0, Math.round(owners.length / 200)) },
+    dns: { requests: 120 + number(500), errors: 1 + number(8), errorRate: .003 + random() * .02 },
+    controlPlane: { apiRequestRate: 25 + number(80), apiErrorRate: .01 + random() * .2, apiLatencyMs: 8 + number(35) },
+    security: { serviceAccounts: Math.max(1, Math.round(snapshot.namespaces.length * 1.7)), roleBindings: Math.max(1, Math.round(snapshot.namespaces.length * 2.2)), clusterRoleBindings: 14, sccs: 8 },
+    imagePullFailures: Math.max(0, Math.round(snapshot.pods.length / 250)),
+    application: { servicesHealthy: totalServices - Math.max(1, Math.round(totalServices * .06)), servicesTotal: totalServices, pendingPods: Math.max(1, Math.round(snapshot.pods.length / 120)), failedPods: Math.max(1, Math.round(snapshot.pods.length / 180)) },
+    efficiency: { requestedCpuCores: snapshot.nodes.length * 2.8, requestedMemoryBytes: snapshot.nodes.length * 6 * 1024 ** 3, podsWithRequests: Math.round(snapshot.pods.length * .84), overProvisionedPods: Math.round(snapshot.pods.length * .09) },
+    securityRisks: { privilegedPods: Math.max(1, Math.round(snapshot.pods.length / 160)), hostNetworkPods: Math.max(1, Math.round(snapshot.pods.length / 100)), rootContainers: Math.max(1, Math.round(snapshot.pods.length / 75)), namespacesWithoutPolicy: snapshot.namespaces.length - policyNamespaces },
+    lifecycle: { kubernetesVersion: 'v1.36.5', deprecatedApiCount: 0 }, podCount: snapshot.pods.length,
+    slo: { services: totalServices, healthy: totalServices - Math.max(1, Math.round(totalServices * .04)), errorBudgetRemaining: 97.4 - random() * 12, p95LatencyMs: 18 + number(65), errorRate: .001 + random() * .012 },
+    dependencies: { services: Math.max(1, Math.round(totalServices * .72)), critical: Math.max(1, Math.round(totalServices * .12)), unhealthy: Math.max(1, Math.round(totalServices * .04)) },
+    changes: { recentDeployments: Math.max(1, Math.round(owners.length / 16)), rollouts: Math.max(1, Math.round(owners.length / 22)), scalingEvents: Math.max(1, Math.round(owners.length / 45)), configChanges: Math.max(1, Math.round(owners.length / 30)) },
+    cost: { hourlyTotal: 4.8 + random() * 19, overProvisionedCpuCores: snapshot.nodes.length * (.2 + random() * .7), overProvisionedMemoryBytes: snapshot.nodes.length * (256 + number(768)) * 1024 ** 3, idleWorkloads: Math.max(1, Math.round(owners.length * .06)) },
+    vulnerabilities: { workloads: owners.length, critical: Math.max(0, Math.round(owners.length / 160)), high: Math.max(1, Math.round(owners.length / 34)), imagesScanned: owners.length + snapshot.pods.length },
+    storageDetails: { usedBytes: pvcTotal * 3.4 * 1024 ** 3, capacityBytes: pvcTotal * 10 * 1024 ** 3, growthBytesPerDay: 180 * 1024 ** 2, backupAgeHours: 2 + number(18) },
+    traces: { services: Math.max(1, Math.round(totalServices * .6)), spansPerSecond: 80 + number(500), errorRate: .002 + random() * .01, slowSpans: Math.max(1, Math.round(totalServices * .03)) },
+    fleet: { clusters: 3, versionDrift: 1, policyDrift: 2, regionalIncidents: 0 },
+    freshness: { kubernetes: new Date().toISOString(), prometheus: new Date(Date.now() - 18_000).toISOString(), loki: new Date(Date.now() - 32_000).toISOString() },
+    servicesDetail: Array.from({ length: Math.min(12, totalServices) }, (_, index) => ({ name: `service-${index + 1}`, namespace: snapshot.namespaces[index % Math.max(1, snapshot.namespaces.length)]?.name, type: index % 4 === 0 ? 'LoadBalancer' : 'ClusterIP', readyEndpoints: index % 11 === 0 ? 0 : 2 + index % 4, desiredEndpoints: 2 + index % 4, ports: index % 2 ? ['http:8080/TCP'] : ['https:443/TCP'], route: index % 4 === 0 ? `service-${index + 1}.apps.example.test` : undefined, tls: index % 2 === 0 })),
+    dependencyDetail: Array.from({ length: Math.min(16, totalServices) }, (_, index) => ({ source: owners[index % Math.max(1, owners.length)]?.name ?? 'frontend', destination: owners[(index + 3) % Math.max(1, owners.length)]?.name ?? 'backend', critical: index % 5 === 0, healthy: index % 13 !== 0 })),
+    sourceStatus: { kubernetes: 'available', prometheus: 'available', loki: 'available' },
+  };
+  snapshot.nodes.forEach((node, index) => { const cpu = 18 + random() * 58; const memory = 26 + random() * 56; node.cpuCores = cpu / 100 * 8; node.memoryBytes = memory / 100 * 32 * 1024 ** 3; node.allocatableCpuCores = 8; node.allocatableMemoryBytes = 32 * 1024 ** 3; node.requestedCpuCores = 4.2; node.requestedMemoryBytes = 18 * 1024 ** 3; node.health = { ready: index % 37 !== 0, memoryPressure: index % 53 === 0, diskPressure: false, pidPressure: false, unschedulable: index % 47 === 0, load1: .2 + random() * 3, cpuPercent: cpu, memoryPercent: memory, diskPercent: 31 + random() * 38, podCount: snapshot.podsForNode(node.name).length }; });
+  snapshot.owners.forEach((owner, index) => { owner.image = `registry.example.com/${owner.namespace}/${owner.name}:${index % 3 === 0 ? '2026.12.1' : 'stable'}`; owner.version = index % 3 === 0 ? '2026.12.1' : 'stable'; owner.rolloutAgeMs = (index + 1) * 3_600_000; });
+  snapshot.pods.forEach((pod, index) => { pod.image = `registry.example.com/${pod.namespace}/${pod.ownerId?.split('/')[1] ?? pod.name}:stable`; pod.qosClass = index % 5 === 0 ? 'Burstable' : 'Guaranteed'; pod.security = { privileged: index % 160 === 0, hostNetwork: index % 100 === 0, runAsRoot: index % 75 === 0 }; pod.health = { ready: index % 29 !== 0, restarts: index % 17 === 0 ? 1 + number(3) : 0, oomKills: index % 41 === 0 ? 1 : 0, reason: index % 29 === 0 ? 'Readiness probe failed' : undefined }; });
+  return health;
+}
+
+defaultSnapshot.health = mockHealth(defaultSnapshot, () => .42);
+
 const randomKinds: WorkloadKind[] = ['Deployment', 'DaemonSet', 'ReplicaSet', 'StatefulSet', 'CronJob'];
 const environments = ['prod', 'staging', 'dev', 'preview'];
 const zones = ['zone-a', 'zone-b', 'zone-c'];
@@ -289,7 +369,7 @@ export function generateMockSnapshot(random = Math.random): Topology {
     return { id: `external-${index + 1}`, name: `External peer ${index + 1}`, category: pick(externals).category,
       ip: `198.18.${Math.floor(slot / 254)}.${slot % 254 + 1}` };
   });
-  const snapshot = createInventory({ nodes, namespaceNames, owners, placements: [...placements.values()], externals: externalPeers });
+  const snapshot: Topology = { ...createInventory({ nodes, namespaceNames, owners, placements: [...placements.values()], externals: externalPeers }), flows: [] };
   // Give every generated pod a baseline observation so large random
   // snapshots do not contain mostly idle owners/namespaces. Random flows are
   // added afterwards to preserve hotspots, drops, DNS, and external traffic.
@@ -315,5 +395,6 @@ export function generateMockSnapshot(random = Math.random): Topology {
     return makeFlow(index, source, destination, dns ? mbps / 40 : mbps, drops, dns ? null : rtt,
       drops ? pick(incidents) : undefined, dns);
   })];
+  snapshot.health = mockHealth(snapshot, random);
   return { ...snapshot, flows };
 }

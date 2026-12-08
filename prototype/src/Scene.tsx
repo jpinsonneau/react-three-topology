@@ -205,8 +205,12 @@ function SiteMesh({ site, activeOwners, hoveredLabel, highlightedNamespace, name
   const height = site.floors.at(-1)?.y ?? 0;
   const siteWidth = site.floorWidth ?? 5.7;
   const siteDepth = site.floorDepth ?? 4.1;
-  const namespaceMatch = site.floors.find(floor => floor.namespace === highlightedNamespace);
   const activeOwner = Boolean(site.owner && activeOwners.has(site.id));
+  // Owner-level emphasis takes precedence over its containing namespace. This
+  // keeps the parent floor from competing visually with the selected/hovered
+  // workload owner or pod.
+  const ownerHighlightActive = activeOwners.size > 0 || Boolean(hoveredOwnerId || hoveredNodeChildId);
+  const namespaceMatch = ownerHighlightActive ? undefined : site.floors.find(floor => floor.namespace === highlightedNamespace);
   const itemSelected = activeOwner || browsing || Boolean(site.namespace && selectedNamespaceId === site.id);
   const showChildControls = showChildPreviews || itemSelected;
   const idle = site.external?.flows === 0;
@@ -934,7 +938,9 @@ function World({ snapshot, inventory, layout, sites, siteGroups, routes, metric,
     const memberIds = new Set(selectedGroup.memberIds);
     return siteGroups.filter(group => !memberIds.has(group.id) || visibleGroupMemberIds.has(group.id));
   }, [selectedGroup, siteGroups, visibleGroupMemberIds]);
-  const highlightedNamespace = layout === 'nodes' && namespace === 'all' ? hoveredNodeNamespace ?? hoveredLabel?.namespace : undefined;
+  const ownerHighlightActive = activeOwners.size > 0 || Boolean(hoveredOwnerId || hoveredNodeChildId);
+  const highlightedNamespace = layout === 'nodes' && namespace === 'all' && !ownerHighlightActive
+    ? hoveredNodeNamespace ?? hoveredLabel?.namespace : undefined;
   const displayedSites = useMemo(() => (
     highlightedNamespace && showChildPreviews ? revealNamespaceOnNodes(snapshot, groupFilteredSites, highlightedNamespace, activeOwners, inventory,
       hoveredNodeNamespace ? browsingNode : undefined, childrenMode, namespacePageSize, childPageSize) : groupFilteredSites
@@ -1679,19 +1685,39 @@ type SceneProps = {
   hoveredFlowId?: string;
 };
 
-class SceneBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
-  state = { failed: false };
+class SceneBoundary extends Component<{ children: ReactNode }, { failed: boolean; error?: string }> {
+  state: { failed: boolean; error?: string } = { failed: false };
 
-  static getDerivedStateFromError() {
-    return { failed: true };
+  static getDerivedStateFromError(error: unknown) {
+    return { failed: true, error: error instanceof Error ? `${error.message}${error.stack ? `\n${error.stack}` : ''}` : String(error) };
+  }
+
+  componentDidCatch(error: unknown) {
+    // Keep the fallback useful in embedded hosts where browser console access
+    // is inconvenient (Headlamp, console plugins, and iframes).
+    console.error('Topology 3D scene failed to initialize', error);
   }
 
   render() {
     if (this.state.failed) {
-      return <p className="scene-fallback">3D rendering is unavailable. The traffic list is still available.</p>;
+      return <div className="scene-fallback">
+        <strong>3D rendering is unavailable</strong>
+        <span>The traffic list is still available.</span>
+        {this.state.error && <small>{this.state.error}</small>}
+      </div>;
     }
     return this.props.children;
   }
+}
+
+function SceneFallback() {
+  const canvas = typeof document !== 'undefined' ? document.createElement('canvas') : undefined;
+  const webgl = Boolean(canvas?.getContext('webgl2') || canvas?.getContext('webgl'));
+  return <div className="scene-fallback">
+    <strong>3D rendering is unavailable</strong>
+    <span>The traffic list is still available.</span>
+    <small>{webgl ? 'The browser supports WebGL, but the scene failed to initialize.' : 'WebGL is unavailable in this browser context. Enable hardware acceleration and allow WebGL for this page.'}</small>
+  </div>;
 }
 
 export function Scene(props: SceneProps) {
@@ -1720,11 +1746,15 @@ export function Scene(props: SceneProps) {
     <SceneBoundary>
       <Canvas key={`${props.layout}-${props.namespace}-${props.viewRevision}-${props.cameraMode ?? 'overview'}`} orthographic={props.cameraMode !== 'first-person'} events={topologyEvents}
         aria-label="Interactive 3D cluster topology"
+        // Do not reject software WebGL contexts. Headlamp can run inside
+        // hardened browser profiles where the GPU is blocklisted even though
+        // WebGL itself is available.
+        gl={{ antialias: true, powerPreference: 'high-performance', failIfMajorPerformanceCaveat: false }}
         camera={props.cameraMode === 'first-person'
           ? { position: [0, 1.7, props.centerZ + props.depth / 2 + 10], fov: 68, near: 0.1, far: Math.max(180, props.depth * 4) }
           : { position: [12 * distanceScale, 1.5 + 44.5 * distanceScale, props.centerZ + 55 * distanceScale], near: 0.1, far: 140 * distanceScale }}
         dpr={[1, 1.5]} frameloop={props.running ? 'always' : 'demand'}
-        fallback={<p className="scene-fallback">3D rendering is unavailable. The traffic list is still available.</p>}>
+        fallback={<SceneFallback />}>
         <color attach="background" args={['#101c2e']} />
         {distanceScale === 1 && <fog attach="fog" args={['#101c2e', 70, 125]} />}
         <World {...props} />

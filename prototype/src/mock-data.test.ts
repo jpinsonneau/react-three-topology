@@ -32,4 +32,18 @@ describe('generated mock traffic', () => {
     expect(options.some(option => option.kind === 'tls-version')).toBe(true);
     expect(options.some(option => option.kind === 'tls-message')).toBe(true);
   });
+
+  it('generates the same health dimensions as a live cluster snapshot', () => {
+    const snapshot = generateMockSnapshot(() => 0.5);
+    expect(snapshot.health).toMatchObject({
+      workloads: expect.any(Array), services: expect.any(Object), storage: expect.any(Object),
+      policies: expect.any(Object), security: expect.any(Object), scheduling: expect.any(Object),
+      application: expect.any(Object), efficiency: expect.any(Object), lifecycle: expect.any(Object),
+    });
+    expect(snapshot.health?.workloads.length).toBeGreaterThan(0);
+    expect(snapshot.nodes.some(node => node.health?.memoryPercent != null)).toBe(true);
+    expect(snapshot.pods.some(pod => pod.health != null)).toBe(true);
+    expect(snapshot.health?.policies.defaultDenyNamespaces).toBeGreaterThan(0);
+    expect(snapshot.health?.policies.details?.some(policy => policy.selectedPods >= 0)).toBe(true);
+  });
 });

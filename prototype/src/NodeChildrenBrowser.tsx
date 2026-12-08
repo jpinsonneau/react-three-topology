@@ -3,12 +3,13 @@ import type { ReactNode } from 'react';
 import { PagedList, pageCount, pageRange } from './paging';
 import { ListControls } from './ListControls';
 import type { ListSort } from './list-utils';
+import { formatBytes, formatCpu } from './topology';
 
 export type NodeChildMode = 'all' | 'namespaces' | 'owners' | 'resources';
 type Child = { id: string; name: string; detail: ReactNode; color?: string };
 
 export function NodeChildrenBrowser({ node, mode, children, page, pageSize, onPage, onSelect, onHover, onClose, modeControls, hasFilters, onFilterNode, onFilterRegion, onFilterZone, filtered, query, onQueryChange, sort, onSortChange }: {
-  node: { id: string; name: string; zone: string; region?: string }; mode: NodeChildMode; children: Child[];
+  node: { id: string; name: string; zone: string; region?: string; cpuCores?: number; memoryBytes?: number; allocatableCpuCores?: number; allocatableMemoryBytes?: number; requestedCpuCores?: number; requestedMemoryBytes?: number; health?: { ready?: boolean; unschedulable?: boolean; cpuPercent?: number; memoryPercent?: number; diskPercent?: number } }; mode: NodeChildMode; children: Child[];
   page: number; pageSize: number; onPage: (page: number) => void; onSelect: (id: string) => void; onHover: (id: string, over: boolean) => void; onClose: () => void; modeControls?: ReactNode; hasFilters?: boolean; onFilterNode?: () => void; onFilterRegion?: () => void; onFilterZone?: () => void; filtered?: boolean;
   query: string; onQueryChange: (query: string) => void; sort: ListSort; onSortChange: (sort: ListSort) => void;
 }) {
@@ -27,6 +28,12 @@ export function NodeChildrenBrowser({ node, mode, children, page, pageSize, onPa
       <div><dt>Region</dt><dd><button className="endpoint-button" type="button" onClick={onFilterRegion}>{node.region ?? 'Unknown region'}</button></dd></div>
       <div><dt>Zone</dt><dd><button className="endpoint-button" type="button" onClick={onFilterZone}>{node.zone}</button></dd></div>
       <div><dt>Contents</dt><dd>{children.length}{(hasFilters || query.trim()) && ' (filtered)'}</dd></div>
+      {node.health && <><div><dt>Status</dt><dd>{node.health.ready === false ? 'Not ready' : node.health.unschedulable ? 'Unschedulable' : 'Ready'}</dd></div>
+        {(node.health.cpuPercent != null || node.cpuCores != null) && <div><dt>CPU</dt><dd>{node.health.cpuPercent != null ? `${node.health.cpuPercent.toFixed(1)}%` : 'Measured'}{node.cpuCores != null && ` · ${formatCpu(node.cpuCores)}`}</dd></div>}
+        {(node.health.memoryPercent != null || node.memoryBytes != null) && <div><dt>Memory</dt><dd>{node.health.memoryPercent != null ? `${node.health.memoryPercent.toFixed(1)}%` : 'Measured'}{node.memoryBytes != null && ` · ${formatBytes(node.memoryBytes)}`}</dd></div>}
+        {node.allocatableCpuCores != null && <div><dt>CPU requests</dt><dd>{formatCpu(node.requestedCpuCores)} / {formatCpu(node.allocatableCpuCores)}</dd></div>}
+        {node.allocatableMemoryBytes != null && <div><dt>Memory requests</dt><dd>{formatBytes(node.requestedMemoryBytes)} / {formatBytes(node.allocatableMemoryBytes)}</dd></div>}
+        {node.health.diskPercent != null && <div><dt>Disk</dt><dd>{node.health.diskPercent.toFixed(1)}%</dd></div>}</>}
     </dl>
     {modeControls}
     <ListControls query={query} onQueryChange={onQueryChange} sort={sort} onSortChange={onSortChange}

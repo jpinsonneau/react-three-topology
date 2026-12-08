@@ -1,12 +1,13 @@
 import { ChevronDown, ChevronUp, Layers3, X } from 'lucide-react';
 import type { ReactNode } from 'react';
 import type { Topology } from './topology';
+import { formatBytes, formatCpu } from './topology';
 import { PagedList, pageCount, pageRange } from './paging';
 import { ListControls } from './ListControls';
 import type { ListSort } from './list-utils';
 
 type NodeFloorBrowserProps = {
-  node: { id: string; name: string; zone: string; region?: string };
+  node: { id: string; name: string; zone: string; region?: string; cpuCores?: number; memoryBytes?: number; allocatableCpuCores?: number; allocatableMemoryBytes?: number; requestedCpuCores?: number; requestedMemoryBytes?: number; health?: { ready?: boolean; memoryPressure?: boolean; diskPressure?: boolean; pidPressure?: boolean; unschedulable?: boolean; load1?: number; cpuPercent?: number; memoryPercent?: number; diskPercent?: number; podCount?: number } };
   floors: ReturnType<Topology['floorsForNode']>;
   page: number;
   pageSize: number;
@@ -43,6 +44,12 @@ export function NodeFloorBrowser({ node, floors, page, pageSize, onPage, onNames
         <div><dt>Region</dt><dd><button className="endpoint-button" type="button" onClick={onFilterRegion}>{node.region ?? 'Unknown region'}</button></dd></div>
         <div><dt>Zone</dt><dd><button className="endpoint-button" type="button" onClick={onFilterZone}>{node.zone}</button></dd></div>
         <div><dt>Namespaces</dt><dd>{floors.length}{(hasFilters || query.trim()) && ' (filtered)'}</dd></div>
+        {node.health && <><div><dt>Status</dt><dd>{node.health.ready === false ? 'Not ready' : node.health.unschedulable ? 'Unschedulable' : 'Ready'}</dd></div>
+          {(node.health.cpuPercent != null || node.cpuCores != null) && <div><dt>CPU</dt><dd>{node.health.cpuPercent != null ? `${node.health.cpuPercent.toFixed(1)}%` : 'Measured'}{node.cpuCores != null && ` · ${formatCpu(node.cpuCores)}`}</dd></div>}
+          {(node.health.memoryPercent != null || node.memoryBytes != null) && <div><dt>Memory</dt><dd>{node.health.memoryPercent != null ? `${node.health.memoryPercent.toFixed(1)}%` : 'Measured'}{node.memoryBytes != null && ` · ${formatBytes(node.memoryBytes)}`}</dd></div>}
+          {node.allocatableCpuCores != null && <div><dt>CPU requests</dt><dd>{formatCpu(node.requestedCpuCores)} / {formatCpu(node.allocatableCpuCores)}</dd></div>}
+          {node.allocatableMemoryBytes != null && <div><dt>Memory requests</dt><dd>{formatBytes(node.requestedMemoryBytes)} / {formatBytes(node.allocatableMemoryBytes)}</dd></div>}
+          {node.health.diskPercent != null && <div><dt>Disk</dt><dd>{node.health.diskPercent.toFixed(1)}%</dd></div>}</>}
       </dl>
       {modeControls}
       <ListControls query={query} onQueryChange={onQueryChange} sort={sort} onSortChange={onSortChange}
