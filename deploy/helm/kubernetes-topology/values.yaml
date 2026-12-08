@@ -1,0 +1,56 @@
+replicaCount: 1
+image:
+  repository: quay.io/example/kubernetes-topology
+  tag: latest
+  digest: ""
+  pullPolicy: IfNotPresent
+  pullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+serviceAccount:
+  create: true
+  name: ""
+  automountServiceAccountToken: true
+rbac:
+  create: true
+  monitoring:
+    enabled: true
+    roleName: cluster-monitoring-view
+service:
+  type: ClusterIP
+  port: 8443
+route:
+  enabled: true
+  host: ""
+  path: /
+  termination: reencrypt
+  insecureEdgeTerminationPolicy: Redirect
+servingCertificate:
+  enabled: true
+  secretName: ""
+  annotation: service.beta.openshift.io/serving-cert-secret-name
+topology:
+  path: /network-topology
+prometheus:
+  url: https://thanos-querier.openshift-monitoring.svc:9091
+  caFile: /var/run/secrets/openshift-service-ca/service-ca.crt
+loki:
+  enabled: true
+  url: http://loki.netobserv.svc.cluster.local:3100
+openshiftServiceCA:
+  enabled: true
+  configMapName: openshift-service-ca.crt
+networkPolicy:
+  enabled: false
+  dnsNamespace: openshift-dns
+  dnsCIDRs: ["172.30.0.10/32"]
+  apiNamespace: openshift-kube-apiserver
+  apiCIDRs: ["172.30.0.1/32", "172.20.0.1/32"]
+  prometheusNamespace: openshift-monitoring
+  lokiNamespace: netobserv
+resources: {}
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}

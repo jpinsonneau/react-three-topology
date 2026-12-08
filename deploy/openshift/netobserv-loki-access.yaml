@@ -1,0 +1,21 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kubernetes-topology-loki-read
+  namespace: netobserv
+  labels:
+    app.kubernetes.io/part-of: kubernetes-topology
+spec:
+  podSelector:
+    matchLabels:
+      app: loki
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kubernetes-topology
+      ports:
+        - protocol: TCP
+          port: 3100

@@ -1,0 +1,31 @@
+{
+  "name": "kubernetes-topology-headlamp-plugin",
+  "version": "0.1.0",
+  "main": "main.js",
+  "private": true,
+  "description": "3D Kubernetes network topology viewer for Headlamp",
+  "scripts": {
+    "prepare:deps": "node ../scripts/headlamp/prepare-plugin-deps.mjs",
+    "start": "npm run prepare:deps && NODE_ENV=production headlamp-plugin start",
+    "build": "npm run prepare:deps && headlamp-plugin build",
+    "package": "headlamp-plugin package",
+    "tsc": "headlamp-plugin tsc",
+    "lint": "headlamp-plugin lint",
+    "test": "headlamp-plugin test"
+  },
+  "keywords": ["headlamp", "headlamp-plugin", "kubernetes", "network-topology"],
+  "devDependencies": {
+    "@kinvolk/headlamp-plugin": "^0.14.0",
+    "@types/react": "^18.3.0",
+    "@types/react-dom": "^18.3.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "typescript": "5.6.2"
+  },
+  "dependencies": {
+    "@react-three/drei": "^9.122.0",
+    "@react-three/fiber": "^8.18.0",
+    "lucide-react": "^0.468.0",
+    "three": "^0.173.0"
+  }
+}

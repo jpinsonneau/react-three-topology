@@ -1,0 +1,20 @@
+# Merge this proxy entry into the ConsolePlugin resource that serves the
+# topology frontend. The browser calls the alias path; the OpenShift console
+# backend adds the logged-in user's token server-side.
+apiVersion: console.openshift.io/v1
+kind: ConsolePlugin
+metadata:
+  name: kubernetes-topology
+spec:
+  proxy:
+    - alias: prometheus
+      authorization: UserToken
+      endpoint:
+        type: Service
+        service:
+          name: prometheus-k8s
+          namespace: openshift-monitoring
+          port: 9091
+
+# Build/deploy the frontend with:
+# VITE_PROMETHEUS_API_PREFIX=/api/proxy/plugin/kubernetes-topology/prometheus

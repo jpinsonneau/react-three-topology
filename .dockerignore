@@ -1,0 +1,14 @@
+**/node_modules
+**/coverage
+**/dist/**/*.map
+.git
+.github
+app/src
+app/scripts
+app/tests
+app/*.ts
+app/*.tsx
+app/*.test.*
+headlamp-plugin
+docs
+scripts

@@ -1,0 +1,14 @@
+{
+  "extends": "../node_modules/@kinvolk/headlamp-plugin/config/plugins-tsconfig.json",
+  "compilerOptions": {
+    "baseUrl": ".",
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2022", "DOM"],
+    "paths": {
+      "@topology/*": ["../app/src/*"]
+    }
+  },
+  "include": ["src/**/*.ts", "src/**/*.tsx", "../app/src/**/*.ts", "../app/src/**/*.tsx"]
+}
